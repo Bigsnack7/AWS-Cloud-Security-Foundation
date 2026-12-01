@@ -8,9 +8,11 @@ on:
         required: true
         type: string
       aws_region:
-        description: Region containing the lab
+        description: Approved region containing the lab
         required: true
-        type: string
+        type: choice
+        options:
+          - us-east-1
         default: us-east-1
       budget_alert_email:
         description: Email used to satisfy the Terraform budget input
@@ -38,6 +40,16 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Enforce approved deployment and state regions
+        env:
+          DEPLOYMENT_REGION: ${{ inputs.aws_region }}
+          STATE_REGION: ${{ vars.TF_STATE_REGION }}
+        run: |
+          if [ "$DEPLOYMENT_REGION" != "us-east-1" ] || [ "$STATE_REGION" != "us-east-1" ]; then
+            echo "Only us-east-1 is approved for deployment and Terraform state." >&2
+            exit 1
+          fi
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -67,18 +79,20 @@ jobs:
       - name: Record plan provenance
         run: |
           python - <<'PY'
-          import json, os
+          import hashlib, json, os
           from pathlib import Path
           metadata = {
               "commit_sha": os.environ["GITHUB_SHA"],
               "branch": os.environ["GITHUB_REF_NAME"],
               "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "aws_region": os.environ["TF_VAR_aws_region"],
               "state_bucket": os.environ["TF_STATE_BUCKET"],
               "state_region": os.environ["TF_STATE_REGION"],
               "state_key": "honeypot-soc/dev.tfstate",
+              "plan_sha256": hashlib.sha256(Path("terraform/tfplan").read_bytes()).hexdigest(),
           }
-          Path("terraform/destroy-plan-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+          Path("terraform/plan-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
           PY
 
       - uses: actions/upload-artifact@v4
@@ -87,5 +101,5 @@ jobs:
           path: |
             terraform/tfplan
             terraform/destroy-plan.txt
-            terraform/destroy-plan-metadata.json
+            terraform/plan-metadata.json
           retention-days: 7

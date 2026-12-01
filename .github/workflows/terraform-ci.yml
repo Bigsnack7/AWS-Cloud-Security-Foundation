@@ -26,6 +26,16 @@ jobs:
         with:
           terraform_version: 1.10.5
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Terraform security scanner
+        run: python -m pip install --disable-pip-version-check checkov==3.4.13
+
+      - name: Scan Terraform infrastructure as code
+        run: checkov --directory terraform --framework terraform --compact
+
       - name: Check formatting
         run: terraform -chdir=terraform fmt -check -recursive
 
@@ -41,5 +51,11 @@ jobs:
       - name: Validate state bucket bootstrap
         run: terraform -chdir=terraform/bootstrap-state validate -no-color
 
-      - name: Test plan safety guard
+      - name: Initialize GitHub OIDC configuration without a backend
+        run: terraform -chdir=terraform/github-oidc init -backend=false -input=false
+
+      - name: Validate GitHub OIDC configuration
+        run: terraform -chdir=terraform/github-oidc validate -no-color
+
+      - name: Test Terraform plan, IAM, and telemetry contracts
         run: python -m unittest discover -s terraform/tests -v

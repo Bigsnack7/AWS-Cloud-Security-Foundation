@@ -7,6 +7,7 @@ enable_windows_honeypot    = false
 enable_smb_listener        = false
 enable_guardduty           = false
 enable_security_hub        = false
+enable_vpc_flow_logs       = false
 enable_aws_config          = false
 enable_budget              = true
 budget_alert_email         = ""

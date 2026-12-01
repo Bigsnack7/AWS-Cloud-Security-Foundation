@@ -3,12 +3,15 @@ data "aws_ssm_parameter" "amazon_linux_2023" {
 }
 
 resource "aws_instance" "web" {
+  #checkov:skip=CKV_AWS_88:This instance is an intentionally internet-facing decoy; the plan guard restricts ingress to explicitly configured honeypot listener CIDRs.
+  #checkov:skip=CKV_AWS_126:Detailed instance metrics incur additional charges; the CloudWatch agent and existing alarms provide the lab telemetry baseline.
   lifecycle {
     ignore_changes = [ami, user_data]
   }
 
   ami                         = data.aws_ssm_parameter.amazon_linux_2023.value
   instance_type               = var.instance_type
+  ebs_optimized               = true
   subnet_id                   = var.subnet_id
   vpc_security_group_ids      = [var.security_group_id]
   associate_public_ip_address = true

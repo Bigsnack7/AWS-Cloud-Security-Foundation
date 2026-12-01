@@ -1,5 +1,19 @@
-variable "aws_region" { type = string }
-variable "environment" { type = string }
+variable "aws_region" {
+  type = string
+
+  validation {
+    condition     = var.aws_region == "us-east-1"
+    error_message = "Only us-east-1 is currently approved for this deployment."
+  }
+}
+variable "environment" {
+  type = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9-]{1,16}$", var.environment))
+    error_message = "environment must be 1-16 lowercase letters, digits, or hyphens."
+  }
+}
 variable "vpc_cidr" { type = string }
 variable "availability_zone" { type = string }
 variable "honeypot_ingress_cidrs" { type = list(string) }
@@ -9,6 +23,7 @@ variable "enable_web_honeypot" { type = bool }
 variable "enable_smb_listener" { type = bool }
 variable "enable_guardduty" { type = bool }
 variable "enable_security_hub" { type = bool }
+variable "enable_vpc_flow_logs" { type = bool }
 variable "enable_aws_config" { type = bool }
 variable "enable_budget" { type = bool }
 variable "budget_alert_email" { type = string }

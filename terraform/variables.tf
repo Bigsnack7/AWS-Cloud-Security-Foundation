@@ -4,8 +4,8 @@ variable "aws_region" {
   default     = "us-east-1"
 
   validation {
-    condition     = can(regex("^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$", var.aws_region))
-    error_message = "aws_region must be a valid AWS region identifier."
+    condition     = var.aws_region == "us-east-1"
+    error_message = "Only us-east-1 is currently approved for this deployment."
   }
 }
 
@@ -32,13 +32,18 @@ variable "environment" {
 }
 
 variable "vpc_cidr" {
-  description = "IPv4 CIDR range for the isolated honeypot VPC."
+  description = "Canonical IPv4 CIDR for the isolated VPCs; /16 through /20 supports their public and private subnet ranges."
   type        = string
   default     = "10.40.0.0/16"
 
   validation {
-    condition     = can(cidrhost(var.vpc_cidr, 0))
-    error_message = "vpc_cidr must be a valid IPv4 CIDR."
+    condition = can(cidrnetmask(var.vpc_cidr)) && try(
+      tonumber(split("/", var.vpc_cidr)[1]) >= 16 &&
+      tonumber(split("/", var.vpc_cidr)[1]) <= 20 &&
+      cidrhost(var.vpc_cidr, 0) == split("/", var.vpc_cidr)[0],
+      false
+    )
+    error_message = "vpc_cidr must be a canonical IPv4 network between /16 and /20."
   }
 }
 
@@ -54,8 +59,11 @@ variable "honeypot_ingress_cidrs" {
   default     = []
 
   validation {
-    condition     = alltrue([for cidr in var.honeypot_ingress_cidrs : can(cidrhost(cidr, 0))])
-    error_message = "Every honeypot_ingress_cidrs entry must be a valid IPv4 CIDR."
+    condition = length(distinct(var.honeypot_ingress_cidrs)) == length(var.honeypot_ingress_cidrs) && alltrue([
+      for cidr in var.honeypot_ingress_cidrs :
+      can(cidrnetmask(cidr)) && try(cidrhost(cidr, 0) == split("/", cidr)[0], false)
+    ])
+    error_message = "honeypot_ingress_cidrs must contain unique, canonical IPv4 CIDRs."
   }
 }
 
@@ -99,19 +107,25 @@ variable "enable_smb_listener" {
 }
 
 variable "enable_guardduty" {
-  description = "Enable GuardDuty; usage-based charges may apply."
+  description = "Enable GuardDuty. Charges depend on analyzed CloudTrail, VPC Flow Logs, DNS data, and enabled protection plans."
   type        = bool
   default     = false
 }
 
 variable "enable_security_hub" {
-  description = "Enable Security Hub; usage-based charges may apply."
+  description = "Enable Security Hub. Charges depend on monitored resources and enabled plans/add-ons; related services may be billed separately."
+  type        = bool
+  default     = false
+}
+
+variable "enable_vpc_flow_logs" {
+  description = "Send all honeypot VPC traffic metadata to CloudWatch Logs; ingestion, storage, and retention are chargeable."
   type        = bool
   default     = false
 }
 
 variable "enable_aws_config" {
-  description = "Enable AWS Config recording and delivery; configuration-item charges may apply."
+  description = "Enable AWS Config recording and managed rules; configuration items and rule evaluations are chargeable."
   type        = bool
   default     = false
 }

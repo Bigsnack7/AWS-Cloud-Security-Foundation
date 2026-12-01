@@ -1,6 +1,15 @@
 provider "aws" {
   region              = var.aws_region
   allowed_account_ids = length(var.allowed_account_ids) > 0 ? var.allowed_account_ids : null
+
+  default_tags {
+    tags = {
+      Project            = "Honeypot-SOC-Lab"
+      Environment        = "bootstrap"
+      ManagedBy          = "Terraform"
+      DataClassification = "TerraformState"
+    }
+  }
 }
 
 data "aws_iam_policy_document" "state_bucket" {
@@ -22,6 +31,10 @@ data "aws_iam_policy_document" "state_bucket" {
 }
 
 resource "aws_s3_bucket" "state" {
+  #checkov:skip=CKV_AWS_18:A separate S3 access-log destination is intentionally not provisioned in the bootstrap root; object-level audit can be enabled with a costed destination or S3 data events.
+  #checkov:skip=CKV_AWS_144:Cross-region replication would violate the approved us-east-1-only scope and add transfer and storage costs.
+  #checkov:skip=CKV_AWS_145:SSE-S3 AES256 is configured explicitly and meets the server-side encryption requirement without KMS request costs.
+  #checkov:skip=CKV2_AWS_62:No bucket-event consumer is required for Terraform state; adding one would expand the state bootstrap event architecture.
   bucket        = var.state_bucket_name
   force_destroy = false
 
@@ -78,6 +91,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "state" {
 
     filter {
       prefix = ""
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
     }
 
     noncurrent_version_expiration {

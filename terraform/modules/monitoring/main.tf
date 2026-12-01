@@ -20,6 +20,9 @@ locals {
 resource "aws_cloudwatch_log_group" "honeypot" {
   for_each = local.log_group_names
 
+  #checkov:skip=CKV_AWS_158:CloudWatch Logs encrypts data at rest with an AWS-owned key; a customer-managed key adds KMS cost and key-management overhead.
+  #checkov:skip=CKV_AWS_338:Retention is configurable and defaults to seven days to limit spend; long-term CloudTrail retention is handled in versioned S3.
+  log_group_class   = "STANDARD"
   name              = each.value
   retention_in_days = var.log_retention_days
 

@@ -3,6 +3,21 @@ output "vpc_ids" {
   value       = module.dev.vpc_ids
 }
 
+output "public_subnet_ids" {
+  description = "Public honeypot listener subnet IDs, one per isolated VPC."
+  value       = module.dev.public_subnet_ids
+}
+
+output "private_subnet_ids" {
+  description = "Isolated private subnet IDs with no internet-gateway, NAT, or peering route."
+  value       = module.dev.private_subnet_ids
+}
+
+output "vpc_flow_log_group_names" {
+  description = "CloudWatch log groups receiving VPC Flow Logs when enabled."
+  value       = module.dev.vpc_flow_log_group_names
+}
+
 output "enabled_instance_ids" {
   description = "Instance IDs for enabled honeypots."
   value       = module.dev.instance_ids

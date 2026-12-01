@@ -1,12 +1,6 @@
 # GitHub Actions OIDC trust for Terraform-Honeypot_Lab (draft, review before applying)
 # Requires AWS provider >= 5.81 (thumbprint_list is optional there; AWS validates GitHub's cert itself).
 
-variable "github_repo" {
-  description = "GitHub repo allowed to assume the roles, as OWNER/REPO"
-  type        = string
-  default     = "Bigsnack7/Terraform-Honeypot_Lab"
-}
-
 # Jobs that declare `environment: NAME` get sub = repo:OWNER@<repo-id>/REPO@<environment-id>:environment:NAME
 # (no branch in the claim), so branch protection must be enforced on the GitHub
 # environment itself (deployment branches + required reviewers).
@@ -19,12 +13,39 @@ variable "plan_subs" {
 }
 
 variable "apply_subs" {
-  description = "OIDC sub claims allowed to assume the apply role (terraform-apply.yml and terraform-destroy-apply.yml)"
+  description = "Exact OIDC subject claims allowed to assume the apply role."
   type        = list(string)
   default = [
     "repo:Bigsnack7@287245995/Terraform-Honeypot_Lab@1463093635:environment:terraform-apply",
+  ]
+}
+
+variable "destroy_subs" {
+  description = "Exact OIDC subject claims allowed to assume the destroy role."
+  type        = list(string)
+  default = [
     "repo:Bigsnack7@287245995/Terraform-Honeypot_Lab@1463093635:environment:terraform-destroy",
   ]
+}
+
+variable "aws_region" {
+  description = "AWS region used by the Terraform deployment workflows."
+  type        = string
+  default     = "us-east-1"
+
+  validation {
+    condition     = var.aws_region == "us-east-1"
+    error_message = "Only us-east-1 is currently approved for this deployment."
+  }
+}
+
+locals {
+  security_tags = {
+    Project            = "Honeypot-SOC-Lab"
+    Environment        = "dev"
+    ManagedBy          = "Terraform"
+    DataClassification = "SecurityConfiguration"
+  }
 }
 
 variable "state_bucket_name" {
@@ -40,110 +61,83 @@ variable "state_key" {
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
+  tags           = local.security_tags
 }
 
-# ---------- Plan role: read-only, may be assumed from PRs and main ----------
-data "aws_iam_policy_document" "plan_trust" {
-  statement {
-    actions = ["sts:AssumeRoleWithWebIdentity"]
+module "github_plan" {
+  source = "../modules/iam/oidc-role"
 
-    principals {
-      type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:aud"
-      values   = ["sts.amazonaws.com"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:sub"
-      values   = var.plan_subs
-    }
-  }
+  role_name                        = "honeypot-soc-dev-github-plan"
+  role_description                 = "Read-only Terraform planning and remote state locking."
+  oidc_provider_arn                = local.oidc_provider_arn
+  trusted_subjects                 = var.plan_subs
+  permissions_boundary_policy_json = data.aws_iam_policy_document.plan_permissions.json
+  tags                             = local.security_tags
+  depends_on                       = [aws_iam_openid_connect_provider.github]
 }
 
-resource "aws_iam_role" "github_plan" {
-  name                 = "honeypot-soc-dev-github-plan"
-  assume_role_policy   = data.aws_iam_policy_document.plan_trust.json
-  max_session_duration = 3600
+module "github_apply" {
+  source = "../modules/iam/oidc-role"
+
+  role_name                        = "honeypot-soc-dev-github-apply"
+  role_description                 = "Creates and updates the reviewed honeypot infrastructure plan."
+  oidc_provider_arn                = local.oidc_provider_arn
+  trusted_subjects                 = var.apply_subs
+  permissions_boundary_policy_json = data.aws_iam_policy_document.apply_boundary.json
+  tags                             = local.security_tags
+  depends_on                       = [aws_iam_openid_connect_provider.github]
 }
 
-resource "aws_iam_role_policy_attachment" "github_plan_readonly" {
-  role       = aws_iam_role.github_plan.name
-  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+module "github_destroy" {
+  source = "../modules/iam/oidc-role"
+
+  role_name                        = "honeypot-soc-dev-github-destroy"
+  role_description                 = "Applies only the separately reviewed Terraform destroy plan."
+  oidc_provider_arn                = local.oidc_provider_arn
+  trusted_subjects                 = var.destroy_subs
+  permissions_boundary_policy_json = data.aws_iam_policy_document.destroy_boundary.json
+  tags                             = local.security_tags
+  depends_on                       = [aws_iam_openid_connect_provider.github]
 }
 
-# Plan reads state and, with use_lockfile=true, must create/delete the .tflock object.
-data "aws_iam_policy_document" "plan_state" {
-  statement {
-    sid       = "ListStatePrefix"
-    actions   = ["s3:ListBucket"]
-    resources = ["arn:aws:s3:::${var.state_bucket_name}"]
-    condition {
-      test     = "StringLike"
-      variable = "s3:prefix"
-      values   = [var.state_key, "${var.state_key}.tflock"]
-    }
-  }
-  statement {
-    sid       = "ReadState"
-    actions   = ["s3:GetObject"]
-    resources = ["arn:aws:s3:::${var.state_bucket_name}/${var.state_key}"]
-  }
-  statement {
-    sid       = "LockFileOnly"
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-    resources = ["arn:aws:s3:::${var.state_bucket_name}/${var.state_key}.tflock"]
-  }
+# Preserve the existing IAM role resources when migrating them into the reusable module.
+moved {
+  from = aws_iam_role.github_plan
+  to   = module.github_plan.aws_iam_role.this
 }
 
+moved {
+  from = aws_iam_role.github_apply
+  to   = module.github_apply.aws_iam_role.this
+}
+
+# Plan reads state and, with use_lockfile=true, must create/delete only the .tflock object.
 resource "aws_iam_role_policy" "github_plan_state" {
-  name   = "tf-state-read-lock"
-  role   = aws_iam_role.github_plan.id
-  policy = data.aws_iam_policy_document.plan_state.json
+  name   = "terraform-plan-read-lock"
+  role   = module.github_plan.role_name
+  policy = data.aws_iam_policy_document.plan_permissions.json
 }
-
-# ---------- Apply role: main branch (or one environment) only ----------
-data "aws_iam_policy_document" "apply_trust" {
-  statement {
-    actions = ["sts:AssumeRoleWithWebIdentity"]
-
-    principals {
-      type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:aud"
-      values   = ["sts.amazonaws.com"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:sub"
-      values   = var.apply_subs
-    }
-  }
-}
-
-resource "aws_iam_role" "github_apply" {
-  name                 = "honeypot-soc-dev-github-apply"
-  assume_role_policy   = data.aws_iam_policy_document.apply_trust.json
-  max_session_duration = 3600
-}
-
-# Deliberately no permissions attached yet. Add a scoped policy built from the
-# resource types in this repo; do NOT attach AdministratorAccess or PowerUserAccess.
 
 output "github_plan_role_arn" {
-  value = aws_iam_role.github_plan.arn
+  value = module.github_plan.role_arn
 }
 
 output "github_apply_role_arn" {
-  value = aws_iam_role.github_apply.arn
+  value = module.github_apply.role_arn
+}
+
+output "github_destroy_role_arn" {
+  value = module.github_destroy.role_arn
+}
+
+output "github_plan_permissions_boundary_arn" {
+  value = module.github_plan.permissions_boundary_arn
+}
+
+output "github_apply_permissions_boundary_arn" {
+  value = module.github_apply.permissions_boundary_arn
+}
+
+output "github_destroy_permissions_boundary_arn" {
+  value = module.github_destroy.permissions_boundary_arn
 }

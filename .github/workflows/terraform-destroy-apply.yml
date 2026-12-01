@@ -12,9 +12,11 @@ on:
         required: true
         type: string
       aws_region:
-        description: Must match the reviewed plan region
+        description: Must match the reviewed plan region; only us-east-1 is approved
         required: true
-        type: string
+        type: choice
+        options:
+          - us-east-1
         default: us-east-1
 
 permissions:
@@ -38,6 +40,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Enforce approved deployment and state regions
+        env:
+          DEPLOYMENT_REGION: ${{ inputs.aws_region }}
+          STATE_REGION: ${{ vars.TF_STATE_REGION }}
+        run: |
+          if [ "$DEPLOYMENT_REGION" != "us-east-1" ] || [ "$STATE_REGION" != "us-east-1" ]; then
+            echo "Only us-east-1 is approved for deployment and Terraform state." >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           name: terraform-destroy-plan-${{ inputs.plan_run_id }}
@@ -52,30 +64,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PLAN_RUN_ID}" > run.json
-          python - <<'PY'
-          import json, os, re, sys
-          from pathlib import Path
-          metadata = json.loads(Path("reviewed-plan/destroy-plan-metadata.json").read_text(encoding="utf-8"))
-          run = json.loads(Path("run.json").read_text(encoding="utf-8"))
-          checks = {
-              "plan branch": metadata.get("branch") == "main",
-              "plan commit": metadata.get("commit_sha") == os.environ["GITHUB_SHA"],
-              "plan run id": metadata.get("run_id") == os.environ["PLAN_RUN_ID"],
-              "plan region": metadata.get("aws_region") == os.environ["PLAN_REGION"],
-              "state bucket": metadata.get("state_bucket") == os.environ["TF_STATE_BUCKET"],
-              "state region": metadata.get("state_region") == os.environ["TF_STATE_REGION"],
-              "state key": metadata.get("state_key") == "honeypot-soc/dev.tfstate",
-              "source workflow": run.get("path") == ".github/workflows/terraform-destroy.yml",
-              "source run": run.get("head_branch") == "main" and run.get("event") == "workflow_dispatch" and run.get("conclusion") == "success",
-          }
-          failed = [name for name, passed in checks.items() if not passed]
-          if failed:
-              print("Destroy approval rejected; mismatched provenance: " + ", ".join(failed), file=sys.stderr)
-              raise SystemExit(1)
-          if not re.fullmatch(r"[0-9a-f]{40}", metadata.get("commit_sha", "")):
-              raise SystemExit("Plan commit SHA is invalid.")
-          print("The approved destroy plan matches this commit, region, backend, and successful plan run.")
-          PY
+          python terraform/scripts/verify_plan_provenance.py reviewed-plan run.json \
+            --expected-workflow ".github/workflows/terraform-destroy.yml" \
+            --expected-run-id "${PLAN_RUN_ID}" \
+            --expected-commit "${GITHUB_SHA}" \
+            --expected-region "${PLAN_REGION}" \
+            --state-bucket "${TF_STATE_BUCKET}" \
+            --state-region "${TF_STATE_REGION}"
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -83,7 +78,7 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_DESTROY_ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
           role-session-name: terraform-destroy-${{ github.run_id }}
 

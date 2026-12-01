@@ -4,12 +4,30 @@ data "aws_partition" "current" {}
 locals {
   audit_bucket_name = "${var.name_prefix}-${data.aws_caller_identity.current.account_id}-${var.aws_region}-audit"
   trail_name        = "${var.name_prefix}-management-trail"
+  config_rules = merge(
+    {
+      cloudtrail-enabled                     = "CLOUD_TRAIL_ENABLED"
+      cloudtrail-log-file-validation-enabled = "CLOUD_TRAIL_LOG_FILE_VALIDATION_ENABLED"
+      s3-bucket-public-read-prohibited       = "S3_BUCKET_PUBLIC_READ_PROHIBITED"
+      s3-bucket-public-write-prohibited      = "S3_BUCKET_PUBLIC_WRITE_PROHIBITED"
+      root-account-mfa-enabled               = "ROOT_ACCOUNT_MFA_ENABLED"
+      iam-user-mfa-enabled                   = "IAM_USER_MFA_ENABLED"
+      encrypted-volumes                      = "ENCRYPTED_VOLUMES"
+    },
+    var.enable_vpc_flow_logs ? {
+      vpc-flow-logs-enabled = "VPC_FLOW_LOGS_ENABLED"
+    } : {}
+  )
   health_namespaces = {
     for name in keys(var.health_log_groups) : name => "Honeypot/${var.name_prefix}/health/${name}"
   }
 }
 
 resource "aws_s3_bucket" "audit" {
+  #checkov:skip=CKV_AWS_18:S3 server-access logging would need a separate destination bucket; object-level data events are not enabled to avoid extra storage and event charges.
+  #checkov:skip=CKV_AWS_144:Cross-region replication would violate the approved us-east-1-only scope and add transfer and storage costs.
+  #checkov:skip=CKV_AWS_145:SSE-S3 AES256 is configured explicitly and meets the server-side encryption requirement without KMS request costs.
+  #checkov:skip=CKV2_AWS_62:No bucket-event consumer is required; CloudTrail management auditing and digest validation cover the configured audit workflow.
   bucket        = local.audit_bucket_name
   force_destroy = false
 
@@ -23,7 +41,7 @@ resource "aws_s3_bucket_ownership_controls" "audit" {
   bucket = aws_s3_bucket.audit.id
 
   rule {
-    object_ownership = "BucketOwnerPreferred"
+    object_ownership = "BucketOwnerEnforced"
   }
 }
 
@@ -68,6 +86,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
       days = var.audit_log_retention_days
     }
 
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+
     noncurrent_version_expiration {
       noncurrent_days = var.audit_log_retention_days
     }
@@ -105,6 +127,11 @@ data "aws_iam_policy_document" "audit_bucket" {
       variable = "aws:SourceArn"
       values   = ["arn:${data.aws_partition.current.partition}:cloudtrail:${var.aws_region}:${data.aws_caller_identity.current.account_id}:trail/${local.trail_name}"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
   }
 
   statement {
@@ -126,6 +153,11 @@ data "aws_iam_policy_document" "audit_bucket" {
       variable = "aws:SourceArn"
       values   = ["arn:${data.aws_partition.current.partition}:cloudtrail:${var.aws_region}:${data.aws_caller_identity.current.account_id}:trail/${local.trail_name}"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
   }
 
   dynamic "statement" {
@@ -140,6 +172,11 @@ data "aws_iam_policy_document" "audit_bucket" {
       }
       actions   = ["s3:GetBucketAcl", "s3:ListBucket"]
       resources = [aws_s3_bucket.audit.arn]
+      condition {
+        test     = "StringEquals"
+        variable = "aws:SourceAccount"
+        values   = [data.aws_caller_identity.current.account_id]
+      }
     }
   }
 
@@ -160,6 +197,11 @@ data "aws_iam_policy_document" "audit_bucket" {
         variable = "s3:x-amz-acl"
         values   = ["bucket-owner-full-control"]
       }
+      condition {
+        test     = "StringEquals"
+        variable = "aws:SourceAccount"
+        values   = [data.aws_caller_identity.current.account_id]
+      }
     }
   }
 }
@@ -170,6 +212,9 @@ resource "aws_s3_bucket_policy" "audit" {
 }
 
 resource "aws_cloudtrail" "management" {
+  #checkov:skip=CKV_AWS_252:CloudTrail log-file delivery notifications are intentionally omitted; CloudWatch alarms use the dedicated alert topic without periodic delivery noise.
+  #checkov:skip=CKV_AWS_35:The destination bucket explicitly enforces SSE-S3 AES256; CloudTrail log-file validation is enabled and no KMS key is required for server-side encryption.
+  #checkov:skip=CKV2_AWS_10:S3 is the authoritative CloudTrail archive; duplicating every management event into CloudWatch Logs adds ingestion cost without a current detection use case.
   name                          = local.trail_name
   s3_bucket_name                = aws_s3_bucket.audit.id
   s3_key_prefix                 = "cloudtrail"
@@ -183,7 +228,14 @@ resource "aws_cloudtrail" "management" {
     read_write_type           = "All"
   }
 
-  depends_on = [aws_s3_bucket_policy.audit]
+  depends_on = [
+    aws_s3_bucket_policy.audit,
+    aws_s3_bucket_ownership_controls.audit,
+    aws_s3_bucket_public_access_block.audit,
+    aws_s3_bucket_server_side_encryption_configuration.audit,
+    aws_s3_bucket_versioning.audit,
+    aws_s3_bucket_lifecycle_configuration.audit,
+  ]
 
   tags = {
     Name = local.trail_name
@@ -191,6 +243,7 @@ resource "aws_cloudtrail" "management" {
 }
 
 resource "aws_sns_topic" "alerts" {
+  #checkov:skip=CKV_AWS_26:The topic carries CloudWatch alarm state and metric metadata only; KMS encryption adds request charges and requires service-publisher key permissions.
   name = "${var.name_prefix}-alerts"
 }
 
@@ -281,6 +334,7 @@ resource "aws_budgets_budget" "monthly" {
 }
 
 resource "aws_guardduty_detector" "this" {
+  #checkov:skip=CKV2_AWS_3:GuardDuty is deliberately disabled by default due usage-based charges and is enabled only through an explicit reviewed input.
   count  = var.enable_guardduty ? 1 : 0
   enable = true
 
@@ -295,6 +349,14 @@ resource "aws_securityhub_account" "this" {
   control_finding_generator = "SECURITY_CONTROL"
 
   depends_on = [aws_guardduty_detector.this]
+}
+
+resource "aws_securityhub_standards_subscription" "foundational" {
+  count = var.enable_security_hub ? 1 : 0
+
+  standards_arn = "arn:${data.aws_partition.current.partition}:securityhub:${var.aws_region}::standards/aws-foundational-security-best-practices/v/1.0.0"
+
+  depends_on = [aws_securityhub_account.this]
 }
 
 resource "aws_cloudwatch_event_rule" "guardduty" {
@@ -364,17 +426,31 @@ data "aws_iam_policy_document" "config_assume_role" {
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRole"]
+
     principals {
       type        = "Service"
       identifiers = ["config.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${data.aws_partition.current.partition}:config:${var.aws_region}:${data.aws_caller_identity.current.account_id}:*"]
     }
   }
 }
 
 resource "aws_iam_role" "config" {
-  count              = var.enable_aws_config ? 1 : 0
-  name               = "${var.name_prefix}-config-recorder"
-  assume_role_policy = data.aws_iam_policy_document.config_assume_role[0].json
+  count                = var.enable_aws_config ? 1 : 0
+  name                 = "${var.name_prefix}-config-recorder"
+  assume_role_policy   = data.aws_iam_policy_document.config_assume_role[0].json
+  permissions_boundary = "arn:${data.aws_partition.current.partition}:iam::aws:policy/service-role/AWS_ConfigRole"
 }
 
 resource "aws_iam_role_policy_attachment" "config" {
@@ -402,7 +478,12 @@ resource "aws_config_delivery_channel" "this" {
 
   depends_on = [
     aws_config_configuration_recorder.this,
-    aws_s3_bucket_policy.audit
+    aws_s3_bucket_policy.audit,
+    aws_s3_bucket_ownership_controls.audit,
+    aws_s3_bucket_public_access_block.audit,
+    aws_s3_bucket_server_side_encryption_configuration.audit,
+    aws_s3_bucket_versioning.audit,
+    aws_s3_bucket_lifecycle_configuration.audit,
   ]
 }
 
@@ -415,6 +496,19 @@ resource "aws_config_configuration_recorder_status" "this" {
     aws_config_delivery_channel.this,
     aws_iam_role_policy_attachment.config
   ]
+}
+
+resource "aws_config_config_rule" "baseline" {
+  for_each = var.enable_aws_config ? local.config_rules : {}
+
+  name = "${var.name_prefix}-${each.key}"
+
+  source {
+    owner             = "AWS"
+    source_identifier = each.value
+  }
+
+  depends_on = [aws_config_configuration_recorder_status.this]
 }
 
 resource "aws_cloudwatch_log_metric_filter" "health" {

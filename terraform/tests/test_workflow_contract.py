@@ -1,0 +1,145 @@
+import hashlib
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import verify_plan_provenance
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_DIRECTORY = REPOSITORY_ROOT / ".github" / "workflows"
+COMMIT = "a" * 40
+PLAN_BYTES = b"reviewed terraform plan"
+
+
+def valid_provenance():
+    digest = hashlib.sha256(PLAN_BYTES).hexdigest()
+    metadata = {
+        "branch": "main",
+        "commit_sha": COMMIT,
+        "run_id": "12345",
+        "run_attempt": 2,
+        "aws_region": "us-east-1",
+        "state_bucket": "terraform-state",
+        "state_region": "us-east-1",
+        "state_key": "honeypot-soc/dev.tfstate",
+        "plan_sha256": digest,
+    }
+    run = {
+        "id": 12345,
+        "path": ".github/workflows/terraform-plan-apply.yml",
+        "head_branch": "main",
+        "head_sha": COMMIT,
+        "run_attempt": 2,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    return metadata, run
+
+
+class PlanProvenanceTests(unittest.TestCase):
+    def validate(self, metadata, run, plan_path):
+        verify_plan_provenance.validate_provenance(
+            metadata,
+            run,
+            plan_path,
+            ".github/workflows/terraform-plan-apply.yml",
+            "12345",
+            COMMIT,
+            "us-east-1",
+            "terraform-state",
+            "us-east-1",
+        )
+
+    def test_accepts_matching_successful_plan_run_and_digest(self):
+        metadata, run = valid_provenance()
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "tfplan"
+            plan_path.write_bytes(PLAN_BYTES)
+            self.validate(metadata, run, plan_path)
+
+    def test_rejects_modified_saved_plan(self):
+        metadata, run = valid_provenance()
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "tfplan"
+            plan_path.write_bytes(b"modified plan")
+            with self.assertRaisesRegex(ValueError, "plan digest"):
+                self.validate(metadata, run, plan_path)
+
+    def test_rejects_run_commit_or_attempt_mismatch(self):
+        metadata, run = valid_provenance()
+        run["head_sha"] = "b" * 40
+        run["run_attempt"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "tfplan"
+            plan_path.write_bytes(PLAN_BYTES)
+            with self.assertRaisesRegex(ValueError, "plan source commit, plan source attempt"):
+                self.validate(metadata, run, plan_path)
+
+
+class WorkflowSecurityContractTests(unittest.TestCase):
+    def read_workflow(self, name):
+        return (WORKFLOW_DIRECTORY / name).read_text(encoding="utf-8")
+
+    def test_workflows_do_not_configure_long_lived_aws_keys(self):
+        for workflow in WORKFLOW_DIRECTORY.glob("terraform-*.yml"):
+            contents = workflow.read_text(encoding="utf-8")
+            for key_name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+                with self.subTest(workflow=workflow.name, key=key_name):
+                    self.assertNotIn(key_name, contents)
+
+    def test_plan_apply_and_destroy_use_separate_oidc_environments_and_roles(self):
+        expected = {
+            "terraform-plan-apply.yml": ("terraform-plan", "AWS_PLAN_ROLE_ARN"),
+            "terraform-destroy.yml": ("terraform-plan", "AWS_PLAN_ROLE_ARN"),
+            "terraform-apply.yml": ("terraform-apply", "AWS_APPLY_ROLE_ARN"),
+            "terraform-destroy-apply.yml": ("terraform-destroy", "AWS_DESTROY_ROLE_ARN"),
+        }
+        for name, (environment, role) in expected.items():
+            contents = self.read_workflow(name)
+            with self.subTest(workflow=name):
+                self.assertIn(f"environment: {environment}", contents)
+                self.assertIn("id-token: write", contents)
+                self.assertIn("aws-actions/configure-aws-credentials@", contents)
+                self.assertIn(f"role-to-assume: ${{{{ vars.{role} }}}}", contents)
+
+    def test_ci_contains_required_static_checks_and_tests(self):
+        contents = self.read_workflow("terraform-ci.yml")
+        for required_check in (
+            "terraform fmt -check -recursive",
+            "checkov --directory terraform --framework terraform",
+            "terraform -chdir=terraform validate",
+            "python -m unittest discover -s terraform/tests -v",
+        ):
+            with self.subTest(check=required_check):
+                self.assertIn(required_check, contents)
+
+    def test_apply_jobs_require_confirmation_and_use_saved_plan(self):
+        expected = {
+            "terraform-apply.yml": ("inputs.confirmation == 'APPROVE'", "Apply the exact reviewed plan"),
+            "terraform-destroy-apply.yml": ("inputs.confirmation == 'DESTROY'", "Apply the exact reviewed destroy plan"),
+        }
+        for name, required in expected.items():
+            contents = self.read_workflow(name)
+            with self.subTest(workflow=name):
+                for fragment in required:
+                    self.assertIn(fragment, contents)
+                self.assertIn("verify_plan_provenance.py reviewed-plan run.json", contents)
+
+    def test_plan_jobs_publish_plans_without_applying_them(self):
+        for name, artifact_name in (
+            ("terraform-plan-apply.yml", "terraform-plan-${{ github.run_id }}"),
+            ("terraform-destroy.yml", "terraform-destroy-plan-${{ github.run_id }}"),
+        ):
+            contents = self.read_workflow(name)
+            with self.subTest(workflow=name):
+                self.assertIn("terraform show -no-color tfplan", contents)
+                self.assertIn(artifact_name, contents)
+                self.assertNotIn("terraform -chdir=terraform apply", contents)
+
+
+if __name__ == "__main__":
+    unittest.main()

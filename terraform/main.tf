@@ -12,6 +12,7 @@ module "dev" {
   enable_smb_listener         = var.enable_smb_listener
   enable_guardduty            = var.enable_guardduty
   enable_security_hub         = var.enable_security_hub
+  enable_vpc_flow_logs        = var.enable_vpc_flow_logs
   enable_aws_config           = var.enable_aws_config
   enable_budget               = var.enable_budget
   budget_alert_email          = var.budget_alert_email

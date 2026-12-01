@@ -4,9 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       aws_region:
-        description: AWS deployment region
+        description: Approved AWS deployment region
         required: true
-        type: string
+        type: choice
+        options:
+          - us-east-1
         default: us-east-1
       budget_alert_email:
         description: Email for the mandatory low-threshold budget alert
@@ -43,17 +45,22 @@ on:
         type: boolean
         default: false
       enable_guardduty:
-        description: Enable GuardDuty; usage-based charges may apply
+        description: GuardDuty charges depend on CloudTrail/VPC Flow Logs/DNS data and enabled protection plans
         required: true
         type: boolean
         default: false
       enable_security_hub:
-        description: Enable Security Hub; usage-based charges may apply
+        description: Charges depend on monitored resources and enabled plans/add-ons
         required: true
         type: boolean
         default: false
       enable_aws_config:
-        description: Enable AWS Config; configuration-item charges may apply
+        description: AWS Config charges depend on recorded items and managed-rule evaluations
+        required: true
+        type: boolean
+        default: false
+      enable_vpc_flow_logs:
+        description: VPC Flow Logs incur CloudWatch ingestion, storage, and retention charges
         required: true
         type: boolean
         default: false
@@ -73,6 +80,7 @@ env:
   TF_VAR_enable_guardduty: ${{ inputs.enable_guardduty }}
   TF_VAR_enable_security_hub: ${{ inputs.enable_security_hub }}
   TF_VAR_enable_aws_config: ${{ inputs.enable_aws_config }}
+  TF_VAR_enable_vpc_flow_logs: ${{ inputs.enable_vpc_flow_logs }}
   TF_VAR_enable_budget: "true"
   TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
   TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
@@ -90,6 +98,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Enforce approved deployment and state regions
+        env:
+          DEPLOYMENT_REGION: ${{ inputs.aws_region }}
+          STATE_REGION: ${{ vars.TF_STATE_REGION }}
+        run: |
+          if [ "$DEPLOYMENT_REGION" != "us-east-1" ] || [ "$STATE_REGION" != "us-east-1" ]; then
+            echo "Only us-east-1 is approved for deployment and Terraform state." >&2
+            exit 1
+          fi
+
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.10.5
@@ -99,6 +117,22 @@ jobs:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
           role-session-name: terraform-plan-${{ github.run_id }}
+
+      - name: Render deployment IAM policies
+        run: |
+          terraform -chdir=terraform/github-oidc init -backend=false -input=false
+          terraform -chdir=terraform/github-oidc plan -input=false -refresh=false \
+            -out="${RUNNER_TEMP}/github-oidc-policy.tfplan" \
+            -var="state_bucket_name=${TF_STATE_BUCKET}" \
+            -var="aws_region=${TF_VAR_aws_region}"
+          terraform -chdir=terraform/github-oidc show -json \
+            "${RUNNER_TEMP}/github-oidc-policy.tfplan" > "${RUNNER_TEMP}/github-oidc-policy-plan.json"
+
+      - name: Validate deployment IAM policies with Access Analyzer
+        run: >-
+          python terraform/scripts/validate-iam-policies.py
+          "${RUNNER_TEMP}/github-oidc-policy-plan.json"
+          --region "${TF_VAR_aws_region}"
 
       - name: Initialize remote state
         run: >-
@@ -112,10 +146,16 @@ jobs:
       - name: Create reviewed plan
         run: terraform -chdir=terraform plan -input=false -out=tfplan
 
-      - name: Block destructive changes
+      - name: Enforce plan safety and security controls
         run: |
           terraform -chdir=terraform show -json tfplan > terraform/plan.json
           python terraform/scripts/guard-plan.py terraform/plan.json
+
+      - name: Validate infrastructure IAM policies with Access Analyzer
+        run: >-
+          python terraform/scripts/validate-iam-policies.py
+          terraform/plan.json
+          --region "${TF_VAR_aws_region}"
 
       - name: Render review copy
         run: terraform -chdir=terraform show -no-color tfplan > terraform/plan.txt
@@ -123,16 +163,18 @@ jobs:
       - name: Record plan provenance
         run: |
           python - <<'PY'
-          import json, os
+          import hashlib, json, os
           from pathlib import Path
           metadata = {
               "commit_sha": os.environ["GITHUB_SHA"],
               "branch": os.environ["GITHUB_REF_NAME"],
               "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "aws_region": os.environ["TF_VAR_aws_region"],
               "state_bucket": os.environ["TF_STATE_BUCKET"],
               "state_region": os.environ["TF_STATE_REGION"],
               "state_key": "honeypot-soc/dev.tfstate",
+              "plan_sha256": hashlib.sha256(Path("terraform/tfplan").read_bytes()).hexdigest(),
           }
           Path("terraform/plan-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
           PY

@@ -18,9 +18,12 @@ module "networking" {
   source = "../../modules/networking"
 
   name_prefix             = local.name_prefix
+  aws_region              = var.aws_region
+  log_retention_days      = var.log_retention_days
   vpc_cidr                = var.vpc_cidr
   availability_zone       = var.availability_zone
   honeypot_ingress_cidrs  = var.honeypot_ingress_cidrs
+  enable_vpc_flow_logs    = var.enable_vpc_flow_logs
   enable_windows_honeypot = var.enable_windows_honeypot
   enable_linux_honeypot   = var.enable_linux_honeypot
   enable_web_honeypot     = var.enable_web_honeypot
@@ -100,6 +103,7 @@ module "security" {
   aws_region               = var.aws_region
   enable_guardduty         = var.enable_guardduty
   enable_security_hub      = var.enable_security_hub
+  enable_vpc_flow_logs     = var.enable_vpc_flow_logs
   enable_aws_config        = var.enable_aws_config
   enable_budget            = var.enable_budget
   budget_alert_email       = var.budget_alert_email
