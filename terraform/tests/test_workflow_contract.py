@@ -85,7 +85,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         return (WORKFLOW_DIRECTORY / name).read_text(encoding="utf-8")
 
     def test_workflows_do_not_configure_long_lived_aws_keys(self):
-        for workflow in WORKFLOW_DIRECTORY.glob("terraform-*.yml"):
+        for workflow in WORKFLOW_DIRECTORY.glob("*.yml"):
             contents = workflow.read_text(encoding="utf-8")
             for key_name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
                 with self.subTest(workflow=workflow.name, key=key_name):
@@ -139,6 +139,81 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                 self.assertIn("terraform show -no-color tfplan", contents)
                 self.assertIn(artifact_name, contents)
                 self.assertNotIn("terraform -chdir=terraform apply", contents)
+
+    def test_sentinelforge_scan_and_remediation_use_separate_roles_and_guards(self):
+        scan = self.read_workflow("sentinelforge-scan.yml")
+        remediation = self.read_workflow("sentinelforge-remediate.yml")
+        policy = (
+            REPOSITORY_ROOT
+            / "terraform"
+            / "github-oidc"
+            / "sentinelforge_oidc.tf"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("environment: sentinelforge-scan", scan)
+        self.assertIn("SENTINELFORGE_SCAN_ROLE_ARN", scan)
+        self.assertIn("--fail-on critical", scan)
+        self.assertIn("environment: terraform-remediate", remediation)
+        self.assertIn("SENTINELFORGE_REMEDIATOR_ROLE_ARN", remediation)
+        self.assertIn("APPLY S3 ENCRYPTION", remediation)
+        self.assertIn("--apply", remediation)
+        self.assertIn("s3:PutEncryptionConfiguration", policy)
+        self.assertIn("local.sentinelforge_remediation_bucket_arns", policy)
+        self.assertIn("sentinelforge_remediation_bucket_names", policy)
+
+    def test_ci_includes_shift_left_security_tools(self):
+        contents = self.read_workflow("terraform-ci.yml")
+        for required_check in (
+            "ruff check sentinelforge tests",
+            "tflint --recursive",
+            "aquasecurity/trivy-action",
+            "gitleaks/gitleaks-action",
+            "terraform fmt -check -recursive",
+        ):
+            with self.subTest(check=required_check):
+                self.assertIn(required_check, contents)
+
+    def test_sentinelforge_workflows_use_dedicated_environments_and_pinned_actions(self):
+        scan = self.read_workflow("sentinelforge-scan.yml")
+        remediation = self.read_workflow("sentinelforge-remediate.yml")
+        ci = self.read_workflow("terraform-ci.yml")
+
+        self.assertIn("environment: sentinelforge-scan", scan)
+        self.assertIn("--published", scan)
+        self.assertIn("environment: terraform-remediate", remediation)
+        self.assertIn("--published", remediation)
+
+        for workflow in (scan, remediation, ci):
+            for line in workflow.splitlines():
+                if "uses:" in line:
+                    action = line.split("uses:", 1)[1].strip()
+                    if "/" in action:
+                        self.assertRegex(action, r"@[0-9a-f]{40}$", action)
+
+    def test_workflows_never_use_pull_request_target_or_run_mutations_in_pull_requests(self):
+        for workflow in WORKFLOW_DIRECTORY.glob("*.yml"):
+            contents = self.read_workflow(workflow.name)
+            self.assertNotIn("pull_request_target:", contents, workflow.name)
+        for workflow_name in (
+            "sentinelforge-remediate.yml",
+            "terraform-apply.yml",
+            "terraform-destroy-apply.yml",
+        ):
+            contents = self.read_workflow(workflow_name)
+            self.assertNotIn("pull_request:", contents, workflow_name)
+
+    def test_live_fixture_configuration_is_opt_in_and_destroyable(self):
+        root = REPOSITORY_ROOT / "terraform" / "live-fixtures"
+        main = (root / "main.tf").read_text(encoding="utf-8")
+        variables = (root / "variables.tf").read_text(encoding="utf-8")
+        self.assertIn("enable_insecure_fixtures", variables)
+        self.assertIn("enable_weak_password_policy", variables)
+        self.assertIn('default = false', variables)
+        self.assertIn("0.0.0.0/0", main)
+        self.assertIn("Action", main)
+        self.assertIn("aws_s3_bucket_public_access_block", main)
+        self.assertIn("aws_s3_bucket_versioning", main)
+        self.assertNotIn("prevent_destroy", main)
 
 
 if __name__ == "__main__":

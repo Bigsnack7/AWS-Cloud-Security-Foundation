@@ -12,9 +12,13 @@ crash.*.log
 backend.hcl
 __pycache__/
 *.py[cod]
+*.egg-info/
 
 ssm-*.json
 win-module.txt
 *.tfplan
 tfplan
 *.tfstate.*
+sentinelforge-report.json
+sentinelforge-audit.jsonl
+sentinelforge-remediation.jsonl

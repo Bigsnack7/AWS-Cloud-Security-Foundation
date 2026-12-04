@@ -1,0 +1,17 @@
+schema_version: "1.0"
+levels:
+  CRITICAL:
+    weight: 25
+    gate: FAIL
+  HIGH:
+    weight: 15
+    gate: FAIL
+  MEDIUM:
+    weight: 7
+    gate: WARN
+  LOW:
+    weight: 2
+    gate: REPORT
+  INFORMATIONAL:
+    weight: 0
+    gate: REPORT

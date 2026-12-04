@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aws-sentinelforge"
+version = "0.1.0"
+description = "AegisForge for AWS: read-only posture scanning and guarded S3 remediation."
+requires-python = ">=3.12"
+dependencies = [
+  "boto3>=1.35,<2",
+  "PyYAML>=6.0,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.0.2",
+  "pytest-cov==7.0.0",
+  "ruff==0.15.17",
+]
+
+[tool.setuptools.packages.find]
+include = ["sentinelforge*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

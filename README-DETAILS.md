@@ -1,593 +1,688 @@
-# Terraform Honeypot Lab
+# AegisForge for AWS — Technical Guide
 
-**Deception-based threat detection on AWS: three isolated decoys, centralized telemetry, version-controlled hunting queries, and a keyless CI/CD pipeline. All of it is Terraform.**
+**SentinelForge implementation package · AWS cloud posture, detection, reporting, and guarded remediation**
+
+> Start with the [one-minute project overview](README.md). This guide contains architecture, implementation boundaries, operating procedures, evidence labels, cost rules, and current validation status.
 
 ![Terraform](https://img.shields.io/badge/Terraform-1.10%2B-7B42BC?logo=terraform&logoColor=white)
-![AWS](https://img.shields.io/badge/AWS-EC2%20%7C%20CloudWatch%20%7C%20CloudTrail-FF9900?logo=amazonaws&logoColor=white)
-![CI](https://img.shields.io/badge/CI-Checkov%20%7C%20IAM%20Access%20Analyzer-2563eb)
-![Auth](https://img.shields.io/badge/CI%20auth-GitHub%20OIDC%20%28no%20static%20keys%29-0ea5e9)
-![Status](https://img.shields.io/badge/telemetry-Linux%20%7C%20Web%20%7C%20Windows-2ea44f)
-
-`Cloud Security` · `AWS` · `Terraform` · `Detection Engineering` · `Blue Team` · `IaC` · `DevSecOps`
-
-> **Looking for the 60-second version?** Read [At a glance](#at-a-glance), then jump to [Proof it works](#proof-it-works).
-
----
-
-## At a glance
-
-| | |
-|---|---|
-| **What it is** | An opt-in AWS lab that deploys SSH, web, and RDP decoys, collects their telemetry, and gives an analyst the queries to investigate it. |
-| **Why it matters** | It covers the full security-engineering loop: *build, expose deliberately, observe, detect, govern, tear down.* |
-| **Isolation** | One VPC per decoy. No peering, no NAT, no load balancer. Private subnets have no default route. |
-| **Deployment security** | GitHub Actions assumes separate plan, apply, and destroy roles through OIDC. Roles are permission-bounded and gated by protected environments. |
-| **Assurance** | 29 offline tests, a plan-time security guard, and a Checkov scan (305 passed, 0 failed, 52 skipped). |
-| **Verified end to end** | Controlled attacks reached CloudWatch for Cowrie, the web form, RDP failed logons (Event 4625), and Sysmon. A saved Logs Insights brute-force query returned results on real events. |
+![AWS](https://img.shields.io/badge/AWS-us--east--1-FF9900?logo=amazonaws&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Status](https://img.shields.io/badge/live%20AWS-not%20verified-orange)
 
 > [!WARNING]
-> **This lab costs money and intentionally exposes hosts to the internet.** EC2, EBS, public IPv4, log ingestion and storage, S3, alarms, data transfer, and optional security services all bill. The AWS Budget sends alerts; it does **not** cap spending. Review the exact plan, exposure, and cost before you apply anything.
-
----
+> AegisForge is not yet live-verified against a real account. Offline unit/mock
+> tests prove implementation behavior, not AWS support or real-resource
+> posture. No AWS resource was created or modified while evolving this repository.
+> Do not interpret historical honeypot screenshots or redacted telemetry as live
+> proof of the AegisForge scanner or remediator.
 
 ## Contents
 
+- [Project identity](#project-identity)
+- [Objective and scope](#objective-and-scope)
 - [Architecture](#architecture)
-- [Proof it works](#proof-it-works)
-- [Honeypot components](#honeypot-components)
-- [Detection engineering](#detection-engineering)
-- [Security design](#security-design)
-- [CI/CD](#cicd)
+- [Scanner design](#scanner-design)
+- [Finding and severity model](#finding-and-severity-model)
+- [Exceptions and accepted risk](#exceptions-and-accepted-risk)
+- [Reporting and evidence](#reporting-and-evidence)
+- [Remediation design](#remediation-design)
+- [Live fixture method](#live-fixture-method)
+- [OIDC and CI/CD](#oidc-and-cicd)
+- [Shift-left pipeline](#shift-left-pipeline)
+- [Cost and Free Tier rules](#cost-and-free-tier-rules)
 - [Quick start](#quick-start)
-- [Cost management](#cost-management)
+- [Honeypot workload](#honeypot-workload)
+- [Repository layout](#repository-layout)
 - [Known limitations](#known-limitations)
 - [Validation status](#validation-status)
-- [Repository layout](#repository-layout)
+- [Definition of Done status](#definition-of-done-status)
+- [Progress and decisions](#progress-and-decisions)
 - [Skills demonstrated](#skills-demonstrated)
 
----
+## Project identity
+
+**AegisForge for AWS** is the project and recruiter-facing platform name.
+
+- `sentinelforge` is the current Python implementation package.
+- `Terraform-Honeypot_Lab` is the existing repository and GitHub name.
+- The existing Linux, web, and Windows honeypot Terraform remains the first audited workload.
+- Renaming or moving the package or honeypot directories was deferred because it would create avoidable churn and is not a live-AWS requirement.
+
+The name was selected to communicate:
+
+- defense and posture management through “Aegis”;
+- repeatable infrastructure and DevSecOps through “Forge”;
+- AWS scope without claiming an official AWS product or certification.
+
+## Objective and scope
+
+The complete objective is to:
+
+1. scan selected AWS services with a read-only boto3 client;
+2. map findings to a transparent risk and gate policy;
+3. emit JSON and JSONL evidence;
+4. perform only explicitly allowlisted, reversible remediation;
+5. preserve keyless GitHub Actions deployment and separate role boundaries;
+6. maintain Terraform, Python, container-safe, and repository security gates;
+7. produce live evidence in `docs/live-evidence/` once AWS approval and credentials are available.
+
+Current implementation scope is intentionally bounded:
+
+| Domain | Implemented checks |
+|---|---|
+| IAM | Password policy; active access keys unused for 90+ days; local customer-managed wildcard/admin policies; credential-report support |
+| S3 | Account/bucket Public Access Block; bucket-policy public status; default encryption; versioning |
+| EC2/EBS | Public security-group ingress; public 22/3389 exposure context; unencrypted volumes; regional EBS default encryption |
+| CloudTrail | Missing/disabled trail; stopped logging; multi-region setting; log validation; KMS configuration |
+| Infrastructure | Terraform fmt/validate, Checkov, TFLint, Trivy config scan, Gitleaks |
+
+The platform does not claim complete AWS coverage, CIS certification, real-time
+continuous monitoring, or proof that a workload is secure.
 
 ## Architecture
 
-Four planes, one flow: **untrusted traffic** hits **isolated decoys**, which emit **telemetry** that feeds **detection**, while a **governance** layer and a **keyless deployment pipeline** keep the whole thing auditable and reproducible.
-
 ```mermaid
-%%{init: {
-  "theme": "base",
-  "themeVariables": {
-    "fontFamily": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-    "fontSize": "14px",
-    "lineColor": "#64748b",
-    "primaryTextColor": "#0f172a"
-  },
-  "flowchart": { "curve": "basis", "nodeSpacing": 35, "rankSpacing": 70, "htmlLabels": true }
-}}%%
-flowchart LR
-  NET(["🌐 <b>PUBLIC INTERNET</b><br/>scanners · brute-forcers · bots"])
+flowchart TB
+  Operator["Operator / Security Reviewer"]
+  Repo["GitHub Repository"]
 
-  subgraph DECOY["① DECOY PLANE &nbsp;·&nbsp; 3 isolated VPCs &nbsp;·&nbsp; no peering &nbsp;·&nbsp; no NAT"]
-    LNX["🐧 <b>Cowrie SSH</b><br/>TCP 22<br/>shell-session capture"]
-    WEB["🕸️ <b>Flask web decoy</b><br/>TCP 80<br/>WordPress · .env · admin lures<br/>honeytokens"]
-    WIN["🪟 <b>Windows Server</b><br/>RDP 3389 · SMB 445 (opt-in)<br/>Security · Sysmon · PowerShell"]
+  subgraph CI["GitHub Actions - Delivery Boundary"]
+    direction LR
+    Static["Shift-left Gates<br/>fmt · validate · Ruff · pytest"]
+    ScanJob["Read-only Scan Workflow"]
+    RemediateJob["terraform-remediate Workflow<br/>manual · main · reviewed"]
   end
 
-  subgraph TELE["② TELEMETRY PLANE"]
-    CWL[("☁️ <b>CloudWatch Logs</b><br/>Cowrie JSON · web access JSON<br/>Windows XML · heartbeats")]
+  subgraph Trust["OIDC Trust Boundary"]
+    direction LR
+    GitHubOIDC["GitHub IAM OIDC Provider"]
+    ScanRole["Scan Role<br/>read-only"]
+    RemediateRole["Remediation Role<br/>single-action allowlist"]
   end
 
-  subgraph DETECT["③ DETECTION PLANE"]
-    QRY["🔎 <b>9 Logs Insights queries</b><br/>SSH · web · RDP · PowerShell<br/>privilege · log-clearing · admin"]
-    ALM["🚨 <b>Alarms</b><br/>EC2 status · heartbeat"]
+  subgraph Platform["AegisForge Platform"]
+    direction TB
+
+    subgraph Discovery["Discovery Plane - no mutation"]
+      direction LR
+      Session["Boto3 Default Chain"]
+      Wrapper["Read-only Operation Wrapper<br/>Get · List · Describe"]
+      Registry["Modular Check Registry"]
+      Checks["IAM · S3 · EC2/EBS · CloudTrail"]
+    end
+
+    subgraph Decision["Policy and Evidence Plane"]
+      direction LR
+      Severity["Severity Policy"]
+      Exceptions["Exception Policy<br/>expiry · owner · evidence"]
+      Risk["Deduplication + Risk Engine"]
+      CIS["CIS AWS Foundations Mapping"]
+      Reports["JSON Report<br/>JSONL Audit"]
+    end
+
+    subgraph Change["Guarded Remediation Plane"]
+      direction LR
+      Validate["Exact Resource + Action Confirmation"]
+      Rollback["Pre-change Rollback Capture"]
+      Fix["One Reversible Fix"]
+      Verify["Before / After Recheck"]
+    end
   end
 
-  subgraph GOV["④ GOVERNANCE PLANE"]
-    TRAIL["📜 <b>CloudTrail</b><br/>multi-region · log validation"]
-    AUD[("🗄️ <b>S3 audit bucket</b><br/>versioned · encrypted<br/>90-day lifecycle")]
-    BUD["💵 <b>AWS Budget</b><br/>spend alerts"]
-    OPT["🛡️ <b>Opt-in</b><br/>GuardDuty · Security Hub<br/>Config · VPC Flow Logs"]
+  subgraph AWS["AWS Account - us-east-1"]
+    direction LR
+    STS["STS Identity"]
+    IAM["IAM"]
+    S3["S3"]
+    EC2["EC2 · EBS"]
+    Trail["CloudTrail"]
+
+    subgraph Workload["FIRST AUDITED WORKLOAD · Terraform Honeypot Lab"]
+      direction LR
+      CowrieSG["Cowrie security group<br/>TCP 22 accepted risk"]
+      Cowrie["Linux EC2<br/>Cowrie SSH decoy"]
+      WebSG["Web security group<br/>TCP 80 accepted risk"]
+      Web["Linux EC2<br/>Flask web decoy"]
+      WindowsSG["Windows security group<br/>TCP 3389 / optional 445 accepted risk"]
+      Windows["Windows EC2<br/>RDP / optional SMB decoy"]
+      CowrieSG -->|"attached to"| Cowrie
+      WebSG -->|"attached to"| Web
+      WindowsSG -->|"attached to"| Windows
+    end
   end
 
-  subgraph CTRL["⚙️ CONTROL PLANE &nbsp;·&nbsp; keyless CI/CD"]
-    GH["🐙 <b>GitHub Actions</b><br/>plan · apply · destroy<br/>protected environments"]
-    OIDC{{"🔑 <b>IAM OIDC</b><br/>short-lived credentials"}}
-    ROLES["👤 <b>3 scoped roles</b><br/>plan · apply · destroy<br/>permission-boundary capped"]
-    TF["🧱 <b>Terraform</b><br/>reviewed plan only"]
-    STATE[("🔒 <b>S3 remote state</b><br/>native lock · prevent_destroy")]
-  end
+  Operator -->|"review and dispatch"| Repo
+  Repo --> Static
+  Repo --> ScanJob
+  Repo --> RemediateJob
 
-  NET -- "CIDR allow-list<br/>per-decoy security group" --> LNX
-  NET -- "CIDR allow-list" --> WEB
-  NET -- "CIDR allow-list" --> WIN
+  ScanJob -->|"id-token: write"| GitHubOIDC
+  GitHubOIDC --> ScanRole
+  ScanRole -->|"short-lived credentials"| Session
 
-  LNX -- "CloudWatch Agent" --> CWL
-  WEB -- "CloudWatch Agent" --> CWL
-  WIN -- "CloudWatch Agent" --> CWL
+  Session --> Wrapper
+  Wrapper --> Registry
+  Registry --> Checks
+  Checks --> STS
+  Checks --> IAM
+  Checks --> S3
+  Checks --> EC2
+  Checks --> CowrieSG
+  Checks --> WebSG
+  Checks --> WindowsSG
+  Checks --> Trail
 
-  CWL --> QRY
-  CWL --> ALM
-  TRAIL --> AUD
+  Checks --> Risk
+  Severity --> Risk
+  Exceptions --> Risk
+  Risk --> CIS
+  CIS --> Reports
 
-  GH -- "OIDC token<br/>environment claim" --> OIDC --> ROLES --> TF
-  TF <--> STATE
-  TF -. "provisions" .-> DECOY
-  TF -. "provisions" .-> TELE
-  TF -. "provisions" .-> GOV
+  Operator -->|"approve exact resource and action"| RemediateJob
+  RemediateJob -->|"id-token: write"| GitHubOIDC
+  GitHubOIDC --> RemediateRole
+  RemediateRole --> Validate
+  Validate --> Rollback
+  Rollback --> Fix
+  Fix --> Verify
+  Verify --> S3
+  Verify --> EC2
+  Verify --> IAM
+  Verify --> Trail
+  Verify --> Reports
 
-  classDef ext fill:#0f172a,stroke:#0f172a,color:#f8fafc,stroke-width:2px
-  classDef decoy fill:#fff7ed,stroke:#ea580c,color:#431407,stroke-width:2px
-  classDef tele fill:#ecfeff,stroke:#0891b2,color:#083344,stroke-width:2px
-  classDef detect fill:#fefce8,stroke:#ca8a04,color:#422006,stroke-width:2px
-  classDef gov fill:#ecfdf5,stroke:#059669,color:#064e3b,stroke-width:2px
-  classDef ctrl fill:#f5f3ff,stroke:#7c3aed,color:#2e1065,stroke-width:2px
+  Reports -->|"local or CI artifact"| Operator
 
-  class NET ext
-  class LNX,WEB,WIN decoy
-  class CWL tele
-  class QRY,ALM detect
-  class TRAIL,AUD,BUD,OPT gov
-  class GH,OIDC,ROLES,TF,STATE ctrl
+  classDef boundary fill:#f8fafc,stroke:#64748b,stroke-width:2px,color:#0f172a
+  classDef delivery fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#172554
+  classDef trust fill:#f5f3ff,stroke:#7c3aed,stroke-width:2px,color:#2e1065
+  classDef discovery fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b
+  classDef policy fill:#fefce8,stroke:#ca8a04,stroke-width:2px,color:#422006
+  classDef change fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#431407
+  classDef aws fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#0f172a
+  classDef workload fill:#fff1f2,stroke:#e11d48,stroke-width:2px,color:#881337
 
-  style DECOY fill:#fffaf5,stroke:#fdba74,stroke-width:2px,color:#9a3412
-  style TELE fill:#f0fdff,stroke:#67e8f9,stroke-width:2px,color:#155e75
-  style DETECT fill:#fffef0,stroke:#fde047,stroke-width:2px,color:#854d0e
-  style GOV fill:#f0fdf4,stroke:#86efac,stroke-width:2px,color:#166534
-  style CTRL fill:#faf5ff,stroke:#c4b5fd,stroke-width:2px,color:#5b21b6
+  class Operator,Repo boundary
+  class Static,ScanJob,RemediateJob delivery
+  class GitHubOIDC,ScanRole,RemediateRole trust
+  class Session,Wrapper,Registry,Checks discovery
+  class Severity,Exceptions,Risk,CIS,Reports policy
+  class Validate,Rollback,Fix,Verify change
+  class STS,IAM,S3,EC2,Trail aws
+  class CowrieSG,Cowrie,WebSG,Web,WindowsSG,Windows workload
+
+  style CI fill:#f8fafc,stroke:#94a3b8,stroke-width:1px
+  style Trust fill:#faf5ff,stroke:#a78bfa,stroke-width:1px
+  style Discovery fill:#f0fdf4,stroke:#86efac,stroke-width:1px
+  style Decision fill:#fefce8,stroke:#fde047,stroke-width:1px
+  style Change fill:#fffaf5,stroke:#fdba74,stroke-width:1px
+  style AWS fill:#f8fafc,stroke:#64748b,stroke-width:2px
+  style Workload fill:#fff1f2,stroke:#fecdd3,stroke-width:2px
 ```
 
-### Design decisions
-
-| Decision | Detail | Trade-off |
-|---|---|---|
-| One VPC per decoy | No peering; separate subnets and security groups | More resources to manage |
-| No NAT Gateway or load balancer | Lower cost, fewer moving parts | Instances use public IPv4 addresses |
-| Egress limited to TCP 443 | Reaches CloudWatch and Systems Manager | Destinations are **not** restricted to AWS endpoints, so arbitrary HTTPS egress remains a containment risk |
-| CIDR-gated listeners | Ingress rules exist only for enabled decoys and listed CIDRs | Broad CIDRs mean internet-wide exposure |
-| Systems Manager for admin | `AmazonSSMManagedInstanceCore` attached when enabled | Requires SSM to be enabled |
-| OIDC roles per action | Separate plan, apply, and destroy roles with environment claims | Trust conditions and environment protections must be configured outside Terraform |
-| Separate OIDC Terraform state | `terraform/github-oidc/` uses its own local state | Local state must be protected separately from CI state |
-
-### Defaults
-
-These are starter values, not a description of the deployed dev environment.
-
-| Component | Purpose | Example default |
-|---|---|---|
-| Linux EC2 | Cowrie SSH decoy | Disabled |
-| Web EC2 | Flask decoy | Disabled |
-| Windows EC2 | RDP decoy with Sysmon and PowerShell telemetry | Disabled |
-| SMB listener | Optional Windows TCP 445 exposure | Disabled |
-| CloudWatch Logs | Application, host, and health logs | 7-day retention |
-| CloudTrail + S3 | Multi-region management-event trail with integrity validation | Enabled; 90-day object lifecycle |
-| GuardDuty, Security Hub, AWS Config, VPC Flow Logs | Optional findings, configuration recording, flow metadata | Disabled |
-| AWS Budget | Monthly spend notifications | Enabled, USD 5 threshold |
-
----
-
-## Proof it works
-
-The strongest claim a lab can make is "I attacked it and the telemetry showed up." This one has controlled-test evidence for each decoy.
-
-**Validated detection path (Windows RDP):**
-
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-monospace, Menlo, Consolas, monospace","fontSize":"13px"}}}%%
-flowchart LR
-  A["🖥️ mstsc<br/>failed logon"] --> B["🛡️ TCP 3389<br/>allow-list"]
-  B --> C["🪟 Security<br/>Event 4625"]
-  C --> D["📡 CloudWatch<br/>Agent"]
-  D --> E["☁️ /honeypot/dev/<br/>windows/security"]
-  E --> F["🔎 Logs Insights<br/>failures &ge; 5 / 5 min"]
-  F --> G["✅ 2 rows<br/>9 and 8 failures"]
-
-  classDef step fill:#f8fafc,stroke:#475569,color:#0f172a,stroke-width:1.5px
-  classDef win fill:#ecfdf5,stroke:#059669,color:#064e3b,stroke-width:2px
-  class A,B,C,D,E,F step
-  class G win
-```
-
-| Decoy | What was tested | Observed result |
-|---|---|---|
-| **Cowrie (Linux)** | One controlled SSH session | Full event chain in `/honeypot/dev/linux/cowrie`, from `session.connect` through `session.closed`, including four `command.input` events |
-| **Flask (web)** | One controlled form POST to `/wp-login.php` | Event in `/honeypot/dev/web/access` with `form_fields: ["log","pwd"]`, `credential_submission: true`, and the `wordpress_admin_probe` honeytoken. Values are never logged |
-| **Windows heartbeat** | Scheduled health task | Three healthy events in `/honeypot/dev/health/windows`, two from the scheduled task |
-| **Windows Security + Sysmon** | Rebuilt, Terraform-created instance | Security events and Sysmon Event IDs 1, 3, 11, and 22 delivered, with no manual patching |
-| **Windows RDP failed logons** | Three controlled `mstsc` attempts | Event 4625 delivered for each attempt (logon type 3, NTLM) |
-| **`windows-rdp-brute-force` query** | Run against real 4625 events | XML parsing and source grouping worked; the `>= 5` threshold returned exactly two rows (9 and 8 failures) from the test source |
-
-**Scope of the evidence.** These are point-in-time samples that verify the event paths for those specific requests. They do not establish continuous health, complete event coverage, negative testing of other source CIDRs, or alarm behavior. See [Validation status](#validation-status).
-
-<details>
-<summary><b>Linux Cowrie runtime evidence</b></summary>
-
-The captured session (2026-11-20 UTC) includes `cowrie.session.connect`, `cowrie.client.version`, `cowrie.client.kex`, `cowrie.login.success`, `cowrie.client.size`, `cowrie.session.params`, four `cowrie.command.input` events, `cowrie.log.closed`, and `cowrie.session.closed`. The terminal shows `whoami`, `uname -a`, `ls`, and `exit`. Identifying fields and submitted credentials are redacted.
-
-![Redacted Cowrie shell session showing the test commands](docs/deployment-evidence/cowrie-session-transcript-redacted.png)
-
-![Redacted CloudWatch event names for connection, client version, and key exchange](docs/deployment-evidence/cowrie-cloudwatch-handshake-redacted.png)
-
-![Redacted CloudWatch event names for login, commands, TTY close, and session close](docs/deployment-evidence/cowrie-cloudwatch-session-events-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Web honeypot runtime evidence</b></summary>
-
-A WordPress-style login form and a controlled POST to `/wp-login.php`, observed in `/honeypot/dev/web/access`. The event records `method: POST`, `form_fields: ["log", "pwd"]`, `credential_submission: true`, and the `wordpress_admin_probe` honeytoken. Field names are logged, **not** submitted values. The screenshot is a sanitized composite.
-
-![Sanitized web honeypot form and CloudWatch POST event](docs/deployment-evidence/web-cloudwatch-post-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Windows heartbeat evidence</b></summary>
-
-Three `windows-honeypot` events with `status: healthy` in `/honeypot/dev/health/windows` on 2026-11-20 (UTC): one manual trigger at about 12:08 UTC and two scheduled-task runs at about 12:11 and 12:16 UTC. Each arrived roughly five seconds after its payload timestamp.
-
-![Redacted Windows healthy heartbeat events in CloudWatch](docs/deployment-evidence/windows-heartbeat-cloudwatch-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Windows Security and Sysmon evidence</b></summary>
-
-The rebuilt Windows instance was created by Terraform without manual patching. CloudWatch received Security and Sysmon telemetry, with observed Sysmon Event IDs 1 (Process Create), 3 (Network Connection), 11 (File Create), and 22 (DNS Query). The Event ID 1 stream included creation of `write-health.ps1` at 13:17:53 UTC, and the screenshot shows an Event ID 3 at 13:18:46 UTC. Instance, host, and network identifiers are omitted.
-
-![Sanitized Windows Sysmon event evidence summary](docs/deployment-evidence/windows-sysmon-events-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Windows ingress allow-list validation</b></summary>
-
-The Windows security group shows TCP 3389 and TCP 445 with a single `/32` operator source CIDR. This confirms the allow-list at inspection time and why controlled attempts could reach the host. It does not prove RDP/SMB authentication succeeded or test other source addresses.
-
-![Redacted Windows security-group rules for TCP 3389 and 445](docs/deployment-evidence/windows-ingress-allow-list-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Windows failed RDP logon (Event 4625) evidence</b></summary>
-
-Three controlled `mstsc` attempts produced Event ID 4625 in CloudWatch at 07:13:50, 07:14:00, and 07:14:08 UTC. The XML records show the failed account `fakeadmin`, logon type 3 (network), NTLM authentication, and the test source address.
-
-The fixed XML regex was validated in Logs Insights: it parsed `src_ip` from the single-quoted XML and returned one source across three five-minute bins (07:10, 07:20, 07:30 UTC), with status `Showing 3 of 15 matched`. With `filter failures >= 5` enabled, the query scanned 223 Security records and returned exactly two rows: 07:30 UTC with 9 failures and 07:50 UTC with 8 failures.
-
-![Redacted CloudWatch failed-RDP logon XML summary](docs/deployment-evidence/windows-rdp-4625-cloudwatch-redacted.png)
-
-![Redacted 4625 account and network details](docs/deployment-evidence/windows-rdp-4625-details-redacted.png)
-
-![Redacted 4625 event metadata and authentication details](docs/deployment-evidence/windows-rdp-4625-event-redacted.png)
-
-![Redacted CloudWatch Logs Insights showing three bins and 15 matched 4625 events](docs/deployment-evidence/windows-rdp-4625-logs-insights-redacted.png)
-
-![Redacted CloudWatch Logs Insights showing two RDP brute-force rows](docs/deployment-evidence/windows-rdp-brute-force-validated-redacted.png)
-
-</details>
-
-<details>
-<summary><b>Windows account lifecycle test (command execution only)</b></summary>
-
-A controlled SSM transcript shows a test account being created, added to Administrators, removed, and deleted (`net user` / `net localgroup`). SSM reported `Success` for all four commands and the temporary parameter file was deleted. The expected Security events are 4720, 4732, 4733, and 4726. This confirms command execution; it does **not** confirm those events reached CloudWatch or that the account-activity query matched them.
-
-![Sanitized PowerShell and SSM account lifecycle evidence](docs/deployment-evidence/windows-account-lifecycle-ssm-redacted.png)
-
-</details>
-
----
-
-## Honeypot components
-
-| Decoy | Simulates | Telemetry |
-|---|---|---|
-| **Cowrie** (Linux) | SSH server on TCP 22 | Cowrie JSON events, host logs, heartbeat |
-| **Flask app** (Linux) | WordPress, `.env`, and admin paths on TCP 80 | JSON access logs, honeytoken hits |
-| **Windows Server** | RDP on TCP 3389 (SMB 445 optional) | Security, System, Sysmon, PowerShell events |
-
-### Cowrie SSH honeypot
-
-Runs Cowrie as a decoy on TCP 22 (not an administration service) and forwards its JSON event log, host logs, and a health heartbeat to CloudWatch Logs.
-
-### Flask web honeypot
-
-Serves HTTP on TCP 80 with routes that mimic common WordPress, `.env`, and admin probes. It logs JSON request events and honeytoken indicators. Form logging records submitted field names and a credential-submission flag, **not** raw passwords.
-
-### Windows RDP honeypot
-
-Exposes an RDP decoy only when enabled and allowed by explicit CIDRs. SMB is a separate opt-in. This is the most expensive component because of compute and licensing costs.
-
-**Telemetry when enabled:**
-
-- Windows Security and System event collection
-- Sysmon process, network, file, DNS, and selected registry events
-- PowerShell script-block logging
-- CloudWatch Agent forwarding for Windows events and health records
-
-**Agent integrity.** The CloudWatch Agent MSI is pinned to version `1.300074.1b2005`. Bootstrap verifies the expected SHA-256 (`3891c26f477cc47cf1b3965b18ffb25532b67e4534b60f692cb6605b6bee1577`) before installing. The package's Authenticode signature was reported valid, signed by Amazon Web Services, Inc.
-
-> [!NOTE]
-> Public listener exposure is intentional for every decoy. Avoid broad CIDRs unless internet-wide exposure is deliberate. Exposure can lead to host compromise, outbound abuse, and log-ingestion and data-transfer charges.
-
----
-
-## Detection engineering
-
-Nine version-controlled CloudWatch Logs Insights queries support manual investigation. Terraform saves the definitions; it does not schedule them or open incidents. Run them in Logs Insights over a time range you choose.
-
-| Query | Source | Focus |
-|---|---|---|
-| [`cowrie-ssh-brute-force.sql`](detections/cloudwatch-logs-insights/cowrie-ssh-brute-force.sql) | Cowrie JSON | Failed SSH logins grouped by source |
-| [`cowrie-command-execution.sql`](detections/cloudwatch-logs-insights/cowrie-command-execution.sql) | Cowrie JSON | Commands entered in shell sessions |
-| [`cowrie-post-exploitation.sql`](detections/cloudwatch-logs-insights/cowrie-post-exploitation.sql) | Cowrie JSON | Download/execute, persistence, evasion, credential-file patterns |
-| [`web-path-scanning.sql`](detections/cloudwatch-logs-insights/web-path-scanning.sql) | Flask access JSON | Repeated honeytoken and 404 path probes |
-| [`windows-rdp-brute-force.sql`](detections/cloudwatch-logs-insights/windows-rdp-brute-force.sql) | Windows Security XML | Failed logons with a parsed source IP |
-| [`windows-suspicious-powershell.sql`](detections/cloudwatch-logs-insights/windows-suspicious-powershell.sql) | PowerShell and Sysmon XML | Suspicious PowerShell and evasion strings |
-| [`windows-privilege-escalation.sql`](detections/cloudwatch-logs-insights/windows-privilege-escalation.sql) | Windows Security/System XML | Special privileges, service installs, scheduled tasks |
-| [`windows-event-log-clearing.sql`](detections/cloudwatch-logs-insights/windows-event-log-clearing.sql) | Windows Security/System XML | Event-log clearing and related commands |
-| [`windows-admin-activity.sql`](detections/cloudwatch-logs-insights/windows-admin-activity.sql) | Windows Security XML | Privileged logons, account/group changes, lockouts, audit-policy changes |
-
-**Validation scope.** Of the nine queries, `windows-rdp-brute-force` has been run against real events (see [Proof it works](#proof-it-works)). The other eight are consistent with the configured event sources at the repository level, but their saved-query results and XML parsing across all configured channels still need runtime validation.
-
-See the [query guide](detections/cloudwatch-logs-insights/README.md) for details and limitations. Restrict access to Cowrie logs, since attempted credentials may be recorded, and keep retention short.
-
----
-
-## Security design
-
-### Governance baseline
-
-- **Region lock.** Deployment is restricted to `us-east-1`. Terraform variable validation, workflow region choices, a state-region preflight, and the reviewed-plan guard reject other regions. The bootstrap-state and OIDC roots enforce the same.
-- **Tagging.** Taggable resources inherit `Project`, `Environment`, `ManagedBy`, and `DataClassification` from their provider. The OIDC role module rejects missing or empty governance tags, and the plan guard checks required keys and values.
-- **Encryption and access.** S3 state and audit buckets use server-side encryption, public-access blocking, and TLS-only policies. EC2 root volumes are encrypted, and CloudWatch Logs uses its AWS-managed at-rest encryption.
-- **Automated checks.** CI runs a pinned Checkov scan, Terraform format and validate across the main, bootstrap, and OIDC roots, the plan security guard, and IAM policy validation. IAM policies are also validated with IAM Access Analyzer in the reviewed-plan workflow.
-
-### Single-account security baseline
-
-This is not an AWS Organizations landing zone. It does not create accounts, OUs, SCPs, delegated administrators, or a log-archive account.
-
-- **VPC Flow Logs** (opt-in): accepted and rejected flow metadata for each decoy VPC, delivered to a dedicated log group. No packet payloads.
-- **AWS Config** (opt-in): records supported resources and evaluates managed rules for CloudTrail, log validation, public S3 access, root/IAM-user MFA, and encrypted EBS. Enabling Flow Logs also enables `VPC_FLOW_LOGS_ENABLED`.
-- **Security Hub** (opt-in): subscribes to AWS Foundational Security Best Practices v1.0.0, with findings forwarded to the alert topic. Intentional honeypot exposure may generate findings; triage them against the documented exposure design rather than suppressing blindly.
-- **GuardDuty**: independently controlled by `enable_guardduty`.
-
-These controls are regional except for account-level checks, and they do not replace Organizations governance, cross-account monitoring, incident response, or a production security review.
-
-### Centralized logging and audit integrity
-
-- CloudTrail records all read and write management events, including global service events, across regions. Log-file validation is on, and delivery targets the `cloudtrail/` S3 prefix.
-- The audit bucket uses S3-managed encryption, enforced bucket-owner ownership, all four Block Public Access settings, and a TLS-only policy. CloudTrail permissions are limited to its exact trail ARN and source account; AWS Config receives a separate, source-account-scoped write path when enabled.
-- Versioning is on. Current and noncurrent versions expire after `audit_log_retention_days` (90 by default). Lab EC2 instances and GitHub deployment roles have **no read access** to audit objects; analyst access must come from a separately authorized identity.
-- Application, host, health, and optional Flow Logs use `STANDARD` log groups with finite retention (7 days by default).
-- The plan guard checks these settings as configuration, which is not proof of live delivery. After deployment, verify with `aws cloudtrail get-trail-status` and `aws cloudtrail validate-logs`.
-
-### Network foundation
-
-- Each decoy has its own VPC, internet gateway, public honeypot subnet, isolated private subnet, route tables, and security group. No peering, transit gateway, or inter-decoy connectivity exists.
-- The public route table has only an internet-gateway default route. Public IPs are assigned explicitly to enabled decoys; subnet auto-assign is off. The private route table has no routes and is not attached to a workload.
-- Listener rules (TCP 22, 80, 3389, optional 445) exist only for enabled decoys and configured CIDRs (empty by default). The only egress rule is TCP 443 to IPv4 destinations; destinations are not restricted to AWS endpoints.
-- The VPC CIDR must be a canonical IPv4 /16 through /20. The plan guard checks the expected three-VPC topology, subnet and route separation, explicit ingress, HTTPS-only egress, and absence of peering.
-- Each isolated VPC's default security group is managed with no ingress or egress rules.
-
-### Terraform remote state
-
-Created by the separate `terraform/bootstrap-state/` stack with server-side encryption, versioning, public-access blocking, a TLS-only policy, native S3 locking (`use_lockfile`), and `prevent_destroy`, so teardown never removes it.
-
-### IAM
-
-- EC2 instance roles grant CloudWatch log-delivery permissions for the configured log groups. When Systems Manager is enabled, `AmazonSSMManagedInstanceCore` is attached.
-- Instance and Flow Logs roles carry customer-managed permissions boundaries. The Config role uses `AWS_ConfigRole` as its boundary. The deployment policy requires these exact boundaries.
-- The optional Flow Logs and Config roles are trust-restricted to this account and region.
-- The [`terraform/github-oidc/`](terraform/github-oidc/) root provisions the GitHub OIDC provider and three roles through the reusable [`terraform/modules/iam/oidc-role/`](terraform/modules/iam/oidc-role/) module:
-
-| Role | Trusts | Permissions |
-|---|---|---|
-| `honeypot-soc-dev-github-plan` | `terraform-plan` environment only | Scoped read access, state read, lock-file operations |
-| `honeypot-soc-dev-github-apply` | `terraform-apply` environment only | Create/update for lab resources |
-| `honeypot-soc-dev-github-destroy` | `terraform-destroy` environment only | Separate destroy permissions |
-
-- Every deployment role has a permissions boundary. Apply and destroy roles explicitly deny changes to all three roles and the OIDC provider.
-- To stay within IAM quotas, the apply role splits permissions between an inline policy and a customer-managed policy; the destroy role uses an inline policy. Plan validation checks the 6,144-character managed-policy limit and the 10,240-character aggregate inline limit.
-- The apply role can pass only the instance, Config, and Flow Logs roles to their matching services, cannot alter their boundaries, and cannot read audit objects. The destroy role explicitly denies deleting lab bucket objects.
-- IAM Access Analyzer validates rendered trust and identity policies, and a local guard rejects broad wildcard write actions.
-- No long-lived AWS access keys are used. Set the repository variables `AWS_PLAN_ROLE_ARN`, `AWS_APPLY_ROLE_ARN`, and `AWS_DESTROY_ROLE_ARN` from the OIDC Terraform outputs. Required reviewers and branch restrictions must be configured on each GitHub environment. Human admin and auditor roles are intentionally deferred.
-
-For module responsibilities, contracts, and state boundaries, see the [Terraform module guide](terraform/modules/README.md).
-
----
-
-## CI/CD
-
-Workflows authenticate to AWS with GitHub Actions OIDC: short-lived credentials, no stored access keys.
-
-| Workflow | Purpose |
+The honeypot decoys are the first audited workload, not separate products or
+scanner code. The scanner evaluates AWS posture (including their security
+groups); it does not claim to inspect the decoy applications themselves.
+Intentional listener exposure is recorded as accepted risk. This is the
+Terraform-defined architecture and does not assert that the workload is
+currently deployed.
+
+### Design boundaries
+
+- One service session is never promoted from read-only use to mutation.
+- Scanner IAM permissions are separate from remediation IAM permissions.
+- Remediation is never triggered by pull requests.
+- All mutation actions require exact resource/action confirmation.
+- Protected resources are denied rather than silently ignored.
+- Findings stay in local files or CI artifacts, not CloudWatch.
+- Account IDs are full in local reports and masked in published artifacts.
+
+## Scanner design
+
+The implementation uses a check registry. Each check is intended to expose:
+
+- `check_id`;
+- `service`;
+- `required_permissions`;
+- `run(context) -> list[Finding]`.
+
+The implemented check groups are:
+
+| Check ID | Required permissions or API family |
 |---|---|
-| [`terraform-ci.yml`](.github/workflows/terraform-ci.yml) | Checkov scan, formatting, backend-free init, validation, plan/IAM guards, telemetry-contract tests |
-| [`terraform-plan-apply.yml`](.github/workflows/terraform-plan-apply.yml) | Validates rendered IAM policies with Access Analyzer, then produces a plan artifact for review (never applies) |
-| [`terraform-apply.yml`](.github/workflows/terraform-apply.yml) | Applies the exact saved plan after confirmation and provenance checks |
-| [`terraform-destroy.yml`](.github/workflows/terraform-destroy.yml) | Creates a separate destroy plan for review |
-| [`terraform-destroy-apply.yml`](.github/workflows/terraform-destroy-apply.yml) | Applies the reviewed destroy plan after confirmation and provenance checks |
+| `S3-POSTURE` | `s3:ListAllMyBuckets`, S3 control/bucket public-access and encryption/versioning/policy reads |
+| `EC2-EBS-POSTURE` | `ec2:DescribeSecurityGroups`, `ec2:DescribeVolumes`, `ec2:GetEbsEncryptionByDefault` |
+| `CLOUDTRAIL-POSTURE` | `cloudtrail:DescribeTrails`, `cloudtrail:GetTrailStatus`, `cloudtrail:GetTrail` |
+| `IAM-POSTURE` | password policy, user/key, credential-report, local-policy, and policy-version reads |
 
-**Provenance.** Apply and destroy-apply verify the source workflow run, commit, run attempt, region, state backend, and SHA-256 digest of the downloaded plan *before* assuming their OIDC roles.
+The scanner wrapper blocks AWS methods unless they begin with `Get*`, `List*`,
+or `Describe*`. Paginators must represent an allowed read operation. The only
+documented read wrapper exception is `GenerateCredentialReport`.
 
-**Plan guard.** Normal apply plans are checked from Terraform's rendered JSON. The guard blocks deletions and replacements and verifies network topology, exposure rules, CloudTrail coverage and validation, audit-bucket controls, standard log groups, encrypted EC2 root volumes, and IMDSv2. When enabled, it also checks Flow Log coverage, required Config rules, and the Security Hub subscription. Destruction uses its own plan/apply flow.
+Every service-level API failure is represented as `ERROR` or `SKIPPED` in the
+check results. It does not silently pass, and it does not stop unrelated checks
+unless the CLI gate is configured to fail on permission/API errors.
 
-**Troubleshooting.** The plan workflow can print selected OIDC claims before assuming the plan role. It decodes claims locally and never prints the JWT.
+## Finding and severity model
 
-**Before using the workflows:**
+Every finding includes:
 
-1. Apply the separate OIDC Terraform root with authorized AWS credentials.
-2. Configure the three role-ARN repository variables and the backend variables.
-3. Configure reviewers and branch restrictions on the `terraform-plan`, `terraform-apply`, and `terraform-destroy` environments (repository settings, not created by Terraform).
-4. Set the OIDC root's `aws_region` to match the region selected in the workflows.
+- finding ID
+- check ID
+- service
+- resource ID
+- title
+- description
+- severity
+- evidence
+- remediation
+- scan timestamp
+- account ID
+- region
+- status
+- optional CIS mapping
 
----
+Severity values are a single enum: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, and
+`INFORMATIONAL`.
+
+The single policy source is [`config/severity-policy.yaml`](config/severity-policy.yaml):
+
+| Severity | Weight | Gate |
+|---|---:|---|
+| CRITICAL | 25 | FAIL |
+| HIGH | 15 | FAIL |
+| MEDIUM | 7 | WARN |
+| LOW | 2 | Report only |
+| INFORMATIONAL | 0 | Report only |
+
+The score starts at 100 and subtracts weights for deduplicated findings:
+
+```text
+score = max(0, 100 - sum(weight per unique check_id/resource_id))
+```
+
+Deduplication prevents one root cause with repeated output from receiving
+multiple independent scores. The score is a prioritization signal, not a
+probability or certification.
+
+CIS AWS Foundations mappings are in [`config/cis-mapping.yaml`](config/cis-mapping.yaml).
+A mapping is only stated where it has a defensible control relationship. No
+mapping is fabricated for a check that is outside a supported CIS control.
+
+## Exceptions and accepted risk
+
+[`config/exceptions.yaml`](config/exceptions.yaml) records accepted risk. An
+entry requires:
+
+- `id`
+- `check_id`
+- `resource_id`
+- `owner`
+- `reason`
+- `created_date`
+- `expires_at`
+- `evidence_link`
+
+Exceptions:
+
+- expire no later than 90 days after creation;
+- fail the gate when malformed or expired;
+- appear as `ACCEPTED_EXCEPTION`, never as silent suppression;
+- must name TCP 22/80/3389/445 intentional honeypot exposures separately;
+- do not assert that an intentionally exposed workload is secure.
+
+## Reporting and evidence
+
+### JSON report
+
+The local JSON report contains:
+
+- schema version;
+- tool;
+- account, region, timing, scope, and read-only status;
+- risk score and severity counts;
+- service check results;
+- exception violations;
+- gate result;
+- findings.
+
+### JSONL audit report
+
+The JSONL report contains a scan-summary record followed by one record per finding.
+
+For published artifacts, account IDs are masked:
+
+```text
+123456789012 -> 1234****9012
+```
+
+The full account ID remains available in the local report for the operator.
+Reports do not include credentials, secret values, or raw sensitive AWS API
+responses.
+
+## Remediation design
+
+Implemented reversible actions:
+
+| Finding | Apply action | Rollback |
+|---|---|---|
+| S3 Public Access Block off | Enable all four settings | Restore saved state or delete the saved block configuration |
+| S3 versioning off | Enable | Suspend versioning and document that it cannot be fully removed |
+| S3 default encryption | Set SSE-S3 or approved KMS configuration | Restore saved configuration |
+| Public SSH/RDP SG rule | Revoke only the matching public 22/3389 rule | Re-authorize the saved rule |
+| Weak IAM password policy | Apply `config/iam-password-policy.json` | Restore saved policy or delete if absent |
+| Active unused access key | Deactivate | Reactivate |
+| EBS default encryption off | Enable account-wide in `us-east-1` | Disable |
+| Stopped CloudTrail logging | Start only an explicitly approved fixture trail | Stop the fixture trail |
+
+Every apply requires:
+
+1. `--apply`;
+2. exact account confirmation;
+3. exact resource confirmation;
+4. exact action confirmation;
+5. rollback file generation before mutation;
+6. post-change matching-check verification;
+7. JSONL actor/timestamp/old-state/new-state/result audit record.
+
+Protected resources include:
+
+- state bucket;
+- audit bucket;
+- CloudTrail trails outside an explicit fixture allowlist;
+- OIDC roles and provider;
+- any resource matching `exceptions.yaml`;
+- Terraform or provider protected resources.
+
+Buckets with a live website configuration require stronger dependency
+confirmation. No bucket, volume, key, policy, instance, or trail is deleted.
+
+No live fix should be claimed until the exact AWS API, before/after output,
+rollback, and redacted audit evidence exist.
+
+## Live fixture method
+
+[`terraform/live-fixtures/`](terraform/live-fixtures/) contains opt-in Terraform
+for separately approved proof fixtures:
+
+- unattached TCP 22 security group open to `0.0.0.0/0`;
+- unattached IAM policy with `Action: "*"`;
+- empty S3 bucket with Public Access Block off and versioning suspended;
+- optional weak account-wide password policy;
+- optional IAM user and active access key.
+
+The fixture root is not in the normal composition and is never applied by CI.
+It is not a substitute for explicit approval.
+
+Before fixture creation, the operator must approve the exact resource, AWS
+charges, original account state, apply command, rollback command, and destroy
+command. No NAT gateway, load balancer, RDS, extra EC2, or extra CloudTrail
+trail is included.
+
+For each live proof, save under `docs/live-evidence/`:
+
+1. UTC command timestamp;
+2. SentinelForge finding JSON;
+3. matching raw AWS CLI `get/list/describe` output;
+4. dry-run output;
+5. rollback file;
+6. apply output;
+7. before/after output;
+8. rollback output;
+9. audit JSONL line.
+
+Redact account IDs, account-bearing ARNs, access-key values, tokens, and
+secrets. Save no raw credential report or secret-bearing API response.
+
+## OIDC and CI/CD
+
+Each OIDC role is separate:
+
+| Role | Environment | Trust |
+|---|---|---|
+| Existing plan role | `terraform-plan` | Repository/environment exact subject |
+| Existing apply role | `terraform-apply` | Repository/environment exact subject |
+| Existing destroy role | `terraform-destroy` | Repository/environment exact subject |
+| SentinelForge scan role | `sentinelforge-scan` | Repository/dedicated exact environment subject |
+| SentinelForge remediator role | `terraform-remediate` | Repository/dedicated exact environment subject |
+
+GitHub workflows use short-lived OIDC credentials, minimum `permissions:`,
+commit-SHA action pins, and no `pull_request_target`.
+
+Deployment and remediation workflows are dispatch/environment controlled.
+Pull requests run static validation only; they never apply Terraform or invoke
+the remediator.
+
+## Shift-left pipeline
+
+Current CI adds:
+
+- Terraform fmt
+- backend-free init/validate for main, bootstrap, OIDC, and fixture roots
+- Checkov
+- TFLint
+- Trivy configuration scan
+- Gitleaks
+- Ruff
+- pytest/unittest
+- workflow contract tests
+
+Dockerfile scanning is not applicable unless a Dockerfile is added. Trivy `fs`
+scan scope is repository-based; a Dockerfile image scan is not run without a
+Docker build artifact.
+
+The historical repository reported 52 Checkov skips. These are not assumed
+valid. Review and refresh the complete skip list with `docs/checkov-skip-review.md`.
+
+## Cost and Free Tier rules
+
+No AWS resources were created for repository implementation or live proof.
+Expected implementation cost: **$0**.
+
+- Do not assume Free Tier eligibility.
+- EC2, EBS, public IPv4, CloudWatch, S3, CloudTrail data events, KMS,
+  optional security services, and data transfer may incur charges.
+- GuardDuty, Security Hub, AWS Config, and VPC Flow Logs stay off and are not
+  scanner dependencies.
+- NAT gateways, load balancers, RDS, extra EC2, and extra trails are not
+  provisioned.
+- Findings stay local or in CI artifacts.
+- The existing USD 5 budget is not a spending cap.
+- A separately approved USD 1 early-warning budget and forecasted-spend alert
+  are recommended alongside the USD 5 budget.
+
+Before AWS resource creation or mutation, state:
+
+1. exact resource;
+2. estimated account-specific cost impact;
+3. dependencies;
+4. apply command;
+5. rollback command;
+6. destroy command.
+
+Then wait for explicit operator approval.
 
 ## Quick start
 
-**Prerequisites:** Terraform 1.10+, an AWS account in `us-east-1`, temporary AWS credentials for the initial bootstrap/OIDC setup, a globally unique S3 state bucket name, and an email address for budget alerts. Use the GitHub Actions OIDC workflows for ongoing operations, and never put AWS access keys in GitHub Actions.
-
-Commands use PowerShell. On macOS or Linux, use `cd` and `cp` instead of `Set-Location` and `Copy-Item`, with forward slashes.
-
-> [!IMPORTANT]
-> **Cost approval gate.** No Terraform plan is a cost estimate. Before any apply, review the exact plan, estimate charges with the AWS Pricing Calculator (compute and Windows licensing, EBS, public IPv4, network traffic, CloudWatch ingestion/storage, S3, optional services), and obtain explicit approval. The USD 5 Budget alert is not a spending cap.
-
-### 1. Bootstrap remote state
+### Offline
 
 ```powershell
-Set-Location terraform\bootstrap-state
-Copy-Item terraform.tfvars.example terraform.tfvars
-# Set a globally unique state bucket name and region.
-terraform init
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_phase1_baseline.py -v
+python -m ruff check sentinelforge tests
+python -m unittest discover -s tests -v
+python -m unittest discover -s terraform/tests -v
 terraform fmt -check -recursive
-terraform validate
-terraform plan -out=bootstrap.tfplan
-terraform show -no-color bootstrap.tfplan
-# The state bucket can incur storage/request charges. Apply only after
-# reviewing the plan, estimating costs, and receiving explicit approval:
-terraform apply bootstrap.tfplan
+terraform -chdir=terraform/live-fixtures init -backend=false -input=false
+terraform -chdir=terraform/live-fixtures validate -no-color
 ```
 
-Keep the bootstrap's local state in a protected location. The state bucket is protected from destruction and is not part of lab teardown.
+### Live scanner
 
-### 2. Configure and review the lab plan
+Only after valid short-lived or OIDC credentials exist:
 
 ```powershell
-Set-Location ..
-Copy-Item backend.hcl.example backend.hcl
-Copy-Item environments\dev\terraform.tfvars.example environments\dev\terraform.tfvars
-# Set the state bucket/region and budget_alert_email.
-# Enable only the intended honeypot and set explicit listener CIDRs.
-terraform init -backend-config=backend.hcl
-terraform fmt -check -recursive
-terraform validate
-terraform plan -var-file=environments\dev\terraform.tfvars -out=tfplan
-terraform show -no-color tfplan
+aws sts get-caller-identity --region us-east-1 --output json
+python -m sentinelforge scan `
+  --region us-east-1 `
+  --exceptions config/exceptions.yaml `
+  --published
 ```
 
-Review the full plan and listener exposure, estimate costs separately, obtain approval, then apply only the exact plan you reviewed.
+The live STS call must be redacted and saved if it is used as evidence.
 
-To enable the optional security baseline, set `enable_vpc_flow_logs`, `enable_aws_config`, and `enable_security_hub` to `true` in the dev variable file. GuardDuty is controlled independently by `enable_guardduty`.
+## Honeypot workload
 
-### 3. Tear down
+The existing decoys are the first audited workload:
 
-**GitHub Actions:** run **Terraform Destroy Plan**, review its artifact, then run **Apply Reviewed Terraform Destroy Plan** with that run ID and the `DESTROY` confirmation. The protected `terraform-destroy` environment must approve.
+| Decoy | Listener | Evidence scope |
+|---|---|---|
+| Cowrie/Linux | TCP 22 | Cowrie JSON, host and health telemetry |
+| Flask/Linux | TCP 80 | Access JSON, honeytoken metadata |
+| Windows | TCP 3389; optional 445 | Security, System, Sysmon, PowerShell |
 
-**Local (authorized):**
-
-```powershell
-terraform plan -destroy -var-file=environments\dev\terraform.tfvars -out=tfplan
-terraform show -no-color tfplan
-# Apply only the exact reviewed plan after explicit approval:
-terraform apply tfplan
-```
-
-The destroy workflow does not remove the OIDC root or the bootstrap state bucket. Audit data must be retained or removed through a separately authorized process (the destroy role cannot delete audit objects). After teardown, verify EC2 instances, EBS volumes and snapshots, public IPv4 addresses, log groups, optional security services, S3 audit objects, and the AWS bill for residual charges.
-
-> [!CAUTION]
-> Never commit generated `.tfvars` files, backend configuration with private details, state files, plans, credentials, or account-specific sensitive data.
-
----
-
-## Cost management
-
-**Defaults that limit spend:** honeypots off; GuardDuty, Security Hub, AWS Config, and Flow Logs off; no NAT Gateway or load balancer; 7-day log retention. Optional services require an explicit variable or workflow input.
-
-- Budget alerts (USD 5 monthly) do not cap spending or stop resources.
-- Stopping an EC2 instance does not remove EBS storage, snapshots, S3 objects, logs, or every public IPv4 charge.
-- **AWS Config:** charges accrue per configuration item and rule evaluation. The recorder uses `all_supported`, so cost scales with resource count and change rate.
-- **GuardDuty:** usage-based on CloudTrail event volume, Flow Log and DNS data analyzed, and enabled protection plans. Charges can continue while instances are stopped.
-- **Security Hub:** pay-as-you-go based on monitored resources and plans; connected services may bill separately.
-- **VPC Flow Logs:** CloudWatch ingestion, storage, and retention; traffic volume drives cost.
-- Do not infer Free Tier eligibility; it depends on account, offer terms, region, and usage.
-- Review the destroy plan before teardown, then check for residual billable resources.
-
----
-
-## Known limitations
-
-- **Single account, single region.** A `us-east-1` foundation, not an Organizations or Control Tower landing zone (no multiple accounts, SCPs, delegated security account, or cross-account log archive).
-- **Evidence is point-in-time.** No AWS-backed plan or fresh live telemetry test was run during the latest repository validation (local STS credentials were invalid), so the runtime evidence above is historical.
-- **No cost modeling.** The repo does not derive AWS cost from Terraform plans.
-- **External configuration.** GitHub environment reviewers and branch restrictions, repository variables, AWS OIDC trust, and account settings must be configured and verified outside the workflow files.
-- **Manual detections.** The nine queries are saved definitions, not scheduled detections. Windows parsing must be validated against the target AMI's actual events.
-- **Exposure and egress.** Listeners are intentionally public when configured, and outbound TCP 443 is not restricted to AWS endpoints.
-- **Local state roots.** The OIDC and bootstrap roots use separate local state. Protect and back it up; the lab S3 backend does not cover it.
-- **Residual audit storage.** Audit objects are protected from normal destroy permissions, so teardown can leave the bucket and its data, and storage charges, until retention expires or a separate cleanup is performed.
-
----
-
-## Validation status
-
-Status as of 2026-12-01. Repository implementation and static validation are not substitutes for live AWS evidence.
-
-### Verified
-
-| Evidence | Scope and limits |
-|---|---|
-| Terraform formatting and backend-free init/validate for main, bootstrap, and OIDC roots; 29 Python tests; Checkov 3.4.13 (305 passed, 0 failed, 52 skipped); workflow YAML parsing; `git diff --check` | Static validation only; no AWS-backed plan, deployment, cost estimate, or live telemetry run |
-| EC2 screenshot: three instances Running, 3/3 status checks | Names truncated; point-in-time |
-| Cowrie session in CloudWatch | One session; not continuous health or other source CIDRs |
-| Web POST in `/honeypot/dev/web/access` | One request; contains field names, not values |
-| Three healthy Windows heartbeats, two from the scheduled task | Not continuous health |
-| Windows Security and Sysmon events (IDs 1, 3, 11, 22) on the Terraform-built instance | Reported samples; not complete coverage |
-| TCP 3389 and 445 show the single `/32` operator CIDR | Allow-list at inspection time; no negative CIDR testing |
-| 4625 regex parsed the source across three five-minute bins (`Showing 3 of 15 matched`) | Confirms parsing and aggregation |
-| `windows-rdp-brute-force` threshold returned two rows (9 and 8 failures) | Confirms parsing, grouping, and `>= 5` threshold on real events; not an alert test |
-| SSM account lifecycle: four `net` commands succeeded | Security Events 4720, 4732, 4733, 4726 expected but not verified in CloudWatch |
-
-### Not yet verified
-
-| Area | Status |
-|---|---|
-| Live IAM Access Analyzer and deployed-role behavior | Static policy checks and offline tests pass; live behavior unverified |
-| Deployed network state | Three isolated VPCs and plan guards tested; live routes and security groups not re-inspected |
-| CloudTrail delivery and digest validation | Configuration checked statically; live delivery not run |
-| AWS Config, GuardDuty, Security Hub | Opt-in; behavior unverified |
-| GitHub environment protections and OIDC execution | Workflow contracts tested; actual protections not verified here |
-| Remaining eight Logs Insights queries | Definitions and offline wiring tests only; no live runs |
-| Deployment evidence for every integration | **Incomplete.** Evidence covers selected historical workload events, not every landing-zone integration or optional service |
-
----
+Historical redacted evidence includes selected connection and telemetry samples.
+Those samples confirm point-in-time event delivery only. They do not prove
+ongoing health, complete event coverage, or live AegisForge posture.
 
 ## Repository layout
 
 ```text
+sentinelforge/                 # scanner, policy, reporting, remediation
+tests/                         # pytest/unittest product regressions
 terraform/
-  bootstrap-state/       # Separate S3 backend bucket bootstrap
-  github-oidc/           # Separate local-state OIDC provider and plan/apply/destroy roles
-  environments/dev/      # Development composition and example variables
-  modules/
-    README.md            # Module responsibilities, contracts, state/provider boundaries
-    networking/          # Isolated VPCs, routes, security groups
-    iam/                 # EC2 profiles, log permissions, reusable bounded OIDC roles
-    linux-honeypot/      # Cowrie EC2 component
-    web-honeypot/        # Flask decoy EC2 component
-    windows-honeypot/    # Windows EC2 and telemetry configuration
-    monitoring/          # CloudWatch log groups and saved queries
-    security/            # CloudTrail, budget, alarms, optional security services
-detections/
-  cloudwatch-logs-insights/   # Saved query definitions and query guide
-.github/workflows/            # CI, plan, apply, and destroy workflows
-docs/deployment-evidence/     # Redacted EC2, Linux, web, and Windows runtime evidence
+  main.tf                      # existing deployment composition entry
+  modules/                     # existing honeypot and security modules
+  github-oidc/                 # existing and SentinelForge OIDC roles
+  live-fixtures/               # opt-in approved live-test resources
+config/
+  severity-policy.yaml
+  exceptions.yaml
+  cis-mapping.yaml
+  iam-password-policy.json
+.github/workflows/             # CI, plan/apply/destroy, scan/remediate
+docs/
+  PROGRESS.md
+  risk-methodology.md
+  checkov-skip-review.md
+  live-evidence/
+detections/cloudwatch-logs-insights/
+docs/deployment-evidence/
 ```
 
----
+No honeypot directory move is recommended at this milestone. Keeping the
+existing layout is the safer choice until the documented rewrite trade-offs are
+reviewed and explicitly approved.
+
+## Known limitations
+
+- The live AWS STS and scanner identity are unverified.
+- Live fixture, permission-failure, remediation, rollback, and residue tests are open.
+- Historical evidence is point-in-time.
+- The scanner does not cover every AWS service.
+- The IAM unused-key check is heuristic and requires 90+ days; live `UseCase`
+  dependencies must be reviewed before deactivation.
+- CloudTrail KMS control review does not claim that SSE-S3 or no customer KMS
+  key is necessarily insecure without account policy context.
+- EBS default encryption does not retroactively encrypt existing volumes.
+- S3 default encryption does not encrypt existing objects.
+- S3 versioning cannot be fully removed after it is enabled.
+- AWS role assumption, GitHub environment protections, and account-wide settings
+  require external configuration.
+
+## Validation status
+
+### Evidence available
+
+| Evidence | Status |
+|---|---|
+| 24 SentinelForge unit tests | Passed offline |
+| 34 repository contract tests | Passed offline |
+| Ruff | Passed offline |
+| Terraform live-fixture validation | Passed offline |
+| Terraform OIDC validation | Passed offline |
+| Terraform formatting | Passed offline |
+| Historical honeypot CloudWatch screenshots | Point-in-time evidence only |
+| Live STS identity | Not tested — invalid local token |
+| Live scanner | Not yet tested |
+| Live permission-denial behavior | Not yet tested |
+| Live fixture scan/fix/rollback | Not yet tested |
+| Post-teardown residue check | Not yet tested |
+
+### Feature evidence labels
+
+Evidence labels in this guide use exactly:
+
+- **Live-verified**
+- **Unit-tested**
+- **Mock-tested**
+- **Not yet tested**
+
+Current posture:
+
+| Feature | Label | Limitation |
+|---|---|---|
+| Severity and gate policy | Unit-tested | Pure policy logic; no live AWS result |
+| Finding schema and deduplication | Unit-tested | No live finding population |
+| JSON/JSONL and masking | Unit-tested | No live published artifact verification |
+| Read-only wrapper | Mock-tested | Mutation blocking tested offline; live role behavior open |
+| Check registry | Unit-tested | Registration contract only |
+| IAM/S3/EC2/CloudTrail checks | Mock-tested or Not yet tested | AWS APIs implemented; live correctness and permission failures remain open |
+| S3 and general remediations | Mock-tested | No real-account apply/rollback proof |
+| EBS default encryption | Not yet tested | Account-wide setting requires live explicit approval |
+| CloudTrail logging | Not yet tested | Only an approved fixture trail may be live-tested |
+| Live honeypot exceptions | Not yet tested | Exceptions are policy only until live detection is proven |
+
+## Definition of Done status
+
+The final Definition of Done is not yet met:
+
+- [ ] Live STS identity
+- [ ] Live permission-failure test
+- [ ] Live true-positive fixture findings
+- [ ] Live false-positive/known-good checks
+- [ ] Live apply and rollback for each supported fix
+- [ ] Live post-teardown residue check
+- [ ] Redacted evidence saved under `docs/live-evidence/`
+- [ ] Fresh Checkov skip review
+- [ ] Workflows parse and execute in GitHub
+- [ ] README and progress documentation synchronized
+
+Offline implementation and test milestones are complete but do not substitute
+for the live evidence gate.
+
+## Progress and decisions
+
+Current recorded progress is in [`docs/PROGRESS.md`](docs/PROGRESS.md).
+
+Decisions:
+
+- Keep the existing honeypot Terraform layout.
+- Do not apply live fixtures without approval.
+- Keep AegisForge brand separate from the `sentinelforge` implementation package.
+- Keep findings and audit output out of CloudWatch.
+- Keep GuardDuty, Security Hub, AWS Config, and VPC Flow Logs independent and off.
+- Use dedicated scan/remediation OIDC trust and environments.
+
+Open:
+
+- live credentials;
+- live AWS account and region;
+- approved fixture scope;
+- final Checkov skip refresh;
+- live CI environment setup.
 
 ## Skills demonstrated
 
-- Designing isolated, intentionally exposed decoy environments in AWS
-- Building reusable, bounded Terraform modules
-- Least-privilege IAM: permission boundaries, instance profiles, keyless CI/CD via OIDC
-- Centralizing host and application telemetry with bounded retention
-- Turning investigation goals into version-controlled Logs Insights queries and validating them on real events
-- Protecting Terraform state and separating plan, apply, and teardown
-- Policy-as-code guardrails: Checkov, plan-JSON guards, IAM Access Analyzer
-- Weighing cost, operational risk, public exposure, and evidence requirements
-
----
+- AWS IAM and OIDC least privilege
+- boto3 posture automation
+- Terraform and infrastructure security
+- DevSecOps shift-left CI/CD
+- Security scoring and exception governance
+- Reversible remediation and rollback evidence
+- JSON/JSONL audit design
+- Honest evidence labeling and known-limitations reporting
 
 ## Author
 
-**Oludemi Joshua**
-Cybersecurity · Cloud Security · Blue Team · Security Automation
-
-Building practical security solutions across cloud infrastructure, identity, monitoring, and security engineering.
+**Oludemi Joshua** · Cybersecurity · Cloud Security · Blue Team · Security Automation

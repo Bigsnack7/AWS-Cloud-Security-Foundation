@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "exceptions": [
+    {
+      "id": "HONEY-LISTENER-EC2-001",
+      "check_id": "ec2-public-ingress",
+      "resource_id": "*",
+      "group_name": "honeypot-soc-dev-*",
+      "reason": "The matched security group belongs to an intentionally Internet-exposed decoy listener. This exception is not a claim that the honeypot is secure.",
+      "approved_by": "Repository owner",
+      "expires_at": "2027-12-31"
+    }
+  ]
+}

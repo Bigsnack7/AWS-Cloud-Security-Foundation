@@ -1,0 +1,42 @@
+schema_version: "1.0"
+exceptions:
+  - id: HONEY-LISTENER-22
+    check_id: ec2-public-ingress
+    resource_id: "*"
+    port: 22
+    group_name: "honeypot-soc-dev-*"
+    owner: "Repository owner"
+    reason: "TCP 22 is an intentionally exposed Cowrie SSH decoy."
+    created_date: "2026-12-04"
+    expires_at: "2027-02-02"
+    evidence_link: "docs/live-evidence/README.md#honeypot-exposure-exceptions"
+  - id: HONEY-LISTENER-80
+    check_id: ec2-public-ingress
+    resource_id: "*"
+    port: 80
+    group_name: "honeypot-soc-dev-*"
+    owner: "Repository owner"
+    reason: "TCP 80 is an intentionally exposed web decoy."
+    created_date: "2026-12-04"
+    expires_at: "2027-02-02"
+    evidence_link: "docs/live-evidence/README.md#honeypot-exposure-exceptions"
+  - id: HONEY-LISTENER-3389
+    check_id: ec2-public-ingress
+    resource_id: "*"
+    port: 3389
+    group_name: "honeypot-soc-dev-*"
+    owner: "Repository owner"
+    reason: "TCP 3389 is an intentionally exposed Windows RDP decoy."
+    created_date: "2026-12-04"
+    expires_at: "2027-02-02"
+    evidence_link: "docs/live-evidence/README.md#honeypot-exposure-exceptions"
+  - id: HONEY-LISTENER-445
+    check_id: ec2-public-ingress
+    resource_id: "*"
+    port: 445
+    group_name: "honeypot-soc-dev-*"
+    owner: "Repository owner"
+    reason: "TCP 445 is an intentionally exposed Windows SMB decoy."
+    created_date: "2026-12-04"
+    expires_at: "2027-02-02"
+    evidence_link: "docs/live-evidence/README.md#honeypot-exposure-exceptions"

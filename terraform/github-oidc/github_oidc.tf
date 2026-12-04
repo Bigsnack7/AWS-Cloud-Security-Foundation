@@ -28,6 +28,22 @@ variable "destroy_subs" {
   ]
 }
 
+variable "sentinelforge_scan_subs" {
+  description = "Exact OIDC subject claims allowed to assume the SentinelForge scan role."
+  type        = list(string)
+  default = [
+    "repo:Bigsnack7@287245995/Terraform-Honeypot_Lab@1463093635:environment:sentinelforge-scan",
+  ]
+}
+
+variable "sentinelforge_remediate_subs" {
+  description = "Exact OIDC subject claims allowed to assume the SentinelForge remediation role."
+  type        = list(string)
+  default = [
+    "repo:Bigsnack7@287245995/Terraform-Honeypot_Lab@1463093635:environment:terraform-remediate",
+  ]
+}
+
 variable "aws_region" {
   description = "AWS region used by the Terraform deployment workflows."
   type        = string
