@@ -140,6 +140,20 @@ class TelemetryContractTests(unittest.TestCase):
         self.assertIsNotNone(root.find(".//ProcessCreate"))
         self.assertIsNotNone(root.find(".//NetworkConnect"))
 
+    def test_ssm_health_fix_creates_directory_and_propagates_script_failure(self):
+        payload = json.loads(
+            (TERRAFORM / "ssm" / "ssm-health-fix.json").read_text(encoding="utf-8")
+        )
+        commands = payload["commands"]
+        self.assertIn(
+            "New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\Honeypot'",
+            commands[0],
+        )
+        self.assertIn(
+            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+            commands[3],
+        )
+
     def test_rdp_brute_force_query_preserves_4625_threshold_and_window(self):
         query = (
             QUERY_DIRECTORY / "windows-rdp-brute-force.sql"
