@@ -100,11 +100,16 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         }
         for name, (environment, role) in expected.items():
             contents = self.read_workflow(name)
+            role_expression = (
+                "${{ env.AWS_APPLY_ROLE_ARN }}"
+                if name == "terraform-apply.yml"
+                else f"${{{{ vars.{role} }}}}"
+            )
             with self.subTest(workflow=name):
                 self.assertIn(f"environment: {environment}", contents)
                 self.assertIn("id-token: write", contents)
                 self.assertIn("aws-actions/configure-aws-credentials@", contents)
-                self.assertIn(f"role-to-assume: ${{{{ vars.{role} }}}}", contents)
+                self.assertIn(f"role-to-assume: {role_expression}", contents)
 
     def test_ci_contains_required_static_checks_and_tests(self):
         contents = self.read_workflow("terraform-ci.yml")
@@ -128,6 +133,25 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                 for fragment in required:
                     self.assertIn(fragment, contents)
                 self.assertIn("verify_plan_provenance.py reviewed-plan run.json", contents)
+
+    def test_terraform_apply_validates_configuration_before_artifact_and_aws_access(self):
+        contents = self.read_workflow("terraform-apply.yml")
+
+        self.assertIn("TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}", contents)
+        self.assertIn("TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}", contents)
+        self.assertIn("AWS_APPLY_ROLE_ARN: ${{ vars.AWS_APPLY_ROLE_ARN }}", contents)
+        self.assertIn('[[ ! "$PLAN_RUN_ID" =~ ^[0-9]+$ ]]', contents)
+        self.assertIn('if [ -z "$TF_STATE_BUCKET" ]', contents)
+        self.assertIn("AWS_APPLY_ROLE_ARN must be a valid IAM role ARN.", contents)
+        self.assertLess(
+            contents.index("Enforce approved deployment and state regions"),
+            contents.index("actions/download-artifact@"),
+        )
+        self.assertLess(
+            contents.index("Verify the reviewed plan provenance"),
+            contents.index("aws-actions/configure-aws-credentials@"),
+        )
+        self.assertIn("role-to-assume: ${{ env.AWS_APPLY_ROLE_ARN }}", contents)
 
     def test_plan_jobs_publish_plans_without_applying_them(self):
         for name, artifact_name in (

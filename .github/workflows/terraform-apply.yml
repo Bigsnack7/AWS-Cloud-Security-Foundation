@@ -24,8 +24,6 @@ permissions:
   actions: read
 
 env:
-  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-  TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
   AWS_DEFAULT_REGION: ${{ inputs.aws_region }}
 
 jobs:
@@ -33,6 +31,10 @@ jobs:
     if: github.ref == 'refs/heads/main' && inputs.confirmation == 'APPROVE'
     runs-on: ubuntu-latest
     environment: terraform-apply
+    env:
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      AWS_APPLY_ROLE_ARN: ${{ vars.AWS_APPLY_ROLE_ARN }}
     permissions:
       contents: read
       actions: read
@@ -42,11 +44,23 @@ jobs:
 
       - name: Enforce approved deployment and state regions
         env:
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
           DEPLOYMENT_REGION: ${{ inputs.aws_region }}
-          STATE_REGION: ${{ vars.TF_STATE_REGION }}
         run: |
-          if [ "$DEPLOYMENT_REGION" != "us-east-1" ] || [ "$STATE_REGION" != "us-east-1" ]; then
+          if [[ ! "$PLAN_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "The plan run ID must be numeric." >&2
+            exit 1
+          fi
+          if [ -z "$TF_STATE_BUCKET" ]; then
+            echo "Repository/environment variable TF_STATE_BUCKET is required." >&2
+            exit 1
+          fi
+          if [ "$TF_STATE_REGION" != "us-east-1" ] || [ "$DEPLOYMENT_REGION" != "us-east-1" ]; then
             echo "Only us-east-1 is approved for deployment and Terraform state." >&2
+            exit 1
+          fi
+          if [[ ! "$AWS_APPLY_ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/.+ ]]; then
+            echo "AWS_APPLY_ROLE_ARN must be a valid IAM role ARN." >&2
             exit 1
           fi
 
@@ -78,7 +92,7 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
         with:
-          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
           role-session-name: terraform-apply-${{ github.run_id }}
 
