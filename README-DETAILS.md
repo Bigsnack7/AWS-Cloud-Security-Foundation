@@ -553,6 +553,7 @@ tests/                         # pytest/unittest product regressions
 terraform/
   main.tf                      # existing deployment composition entry
   modules/                     # existing honeypot and security modules
+  ssm/                         # Systems Manager command payloads and usage notes
   github-oidc/                 # existing and SentinelForge OIDC roles
   live-fixtures/               # opt-in approved live-test resources
 config/

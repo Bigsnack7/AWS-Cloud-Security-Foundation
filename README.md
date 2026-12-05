@@ -232,6 +232,7 @@ Before any billable AWS action, report resource, cost, and destroy steps and wai
 sentinelforge/              # Scanner, policy, reports, remediator
 tests/                      # Product pytest/unittest regression coverage
 terraform/                  # Honeypot, OIDC, state, and live fixture roots
+terraform/ssm/              # Systems Manager command payloads and usage notes
 terraform/live-fixtures/    # Opt-in, never-applied insecure fixtures
 config/                     # Severity, exceptions, CIS mapping, IAM policy
 docs/                       # Progress, evidence, methodology, and Checkov review
@@ -242,7 +243,8 @@ docs/deployment-evidence/   # Historical redacted honeypot evidence
 
 ## Repository safety
 
-- No honeypot code or Terraform layout is moved until the owner approves the trade-offs.
+- Core honeypot code and Terraform module layout remain unchanged.
+- Supporting SSM payloads are grouped under `terraform/ssm/`.
 - GitHub Actions use commit-SHA action pins and OIDC, not long-lived AWS keys.
 - No `pull_request_target` workflow or Terraform/remediation mutation in pull requests.
 - Reports mask account IDs by default in published artifacts.

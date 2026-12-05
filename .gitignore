@@ -22,3 +22,5 @@ tfplan
 sentinelforge-report.json
 sentinelforge-audit.jsonl
 sentinelforge-remediation.jsonl
+/terraform/.local/
+!terraform/ssm/ssm-*.json
